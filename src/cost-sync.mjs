@@ -31,7 +31,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { every, harnessOf, TERMINAL_RUN, UUID } from "./util.mjs";
 import { estimateUsd, loadPrices, normalizeModel, priceFor, splitTokens } from "./prices.mjs";
-import { readJson, writeJson } from "./store.mjs";
+import { readJson, rename, writeJson } from "./store.mjs";
 import { companyAgents, describeIssues, validationIssues } from "./paperclip.mjs";
 
 const RUN_WINDOW = 1000; // Paperclip returns at most this many runs, newest first
@@ -457,7 +457,7 @@ export function createCostSync(ctx) {
   function takeRetries(state) {
     const taken = `${retryFile}.taken-${process.pid}`;
     try {
-      fs.renameSync(retryFile, taken);
+      rename(retryFile, taken);
     } catch (err) {
       if (err.code !== "ENOENT") log.warn("cost sync: could not read the runs queued to be posted again", { file: retryFile, error: err.message });
       return;

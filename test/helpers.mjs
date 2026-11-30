@@ -6,6 +6,13 @@ import { createContext } from "../src/context.mjs";
 import { createStateStore } from "../src/store.mjs";
 import { startFake } from "./fake-paperclip.mjs";
 
+// The commands' colour follows the terminal (src/colour.mjs), and `node --test` run in a
+// terminal hands its test files FORCE_COLOR=1, so text the tests read would carry colour
+// codes there and not in CI or a pipe. Off for every test file that loads this one, so
+// the output is the same wherever the suite runs; a test about colour sets FORCE_COLOR=1
+// itself. The test runner's own report keeps its colour.
+process.env.FORCE_COLOR = "0";
+
 export function tempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "pch-test-"));
 }

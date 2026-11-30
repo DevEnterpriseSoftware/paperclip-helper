@@ -20,8 +20,13 @@
 // exhausted"). A comment naming a run isn't a live path; a scheduled monitor is. So
 // while the run an agent waits on is still going, the watchdog gives its issue a
 // Paperclip monitor of its own: one check, hours out (the run's worst case), whose
-// notes name the run. The watchdog still reports the run when it finishes and clears
-// the monitor in the same step; the monitor fires only if that report never comes.
+// notes name the run. The watchdog still reports the run when it finishes; the monitor
+// fires only if that report never comes. It is cleared once the agent's run for the
+// report has started, not with the report: cleared with it, the issue would have no live
+// path while the report's wake waits to start, Paperclip's guard would take the agent's
+// previous run as one that ended without a disposition again, and the report's wake would
+// start as that run's disposition repair, one attempt from the board (settleReports). A
+// report's wake that ended in that recovery anyway is restored once (checkReportLoops).
 //
 // A hold keeps it, and is kept while the run goes. Paperclip can hold the issue for
 // reconciliation while the backstop stands (a disposition repair the monitor made
@@ -37,7 +42,8 @@
 // so the wait is still known then.
 
 import { listIssues } from "./paperclip.mjs";
-import { activeOn, asleep, mapLimit, pausedRefusal, ts } from "./util.mjs";
+import { ACTIVE_RUN, activeOn, agentMention, asleep, mapLimit, onIssue, pausedRefusal, ts, WATCHDOG_SIGNATURE } from "./util.mjs";
+import { pendingCards } from "./questions.mjs";
 
 // Runs are referred to by id (11 digits today) or by URL. A bare number needs at
 // least 9 digits and a word that says it's a run, so a PR or issue number never
@@ -164,7 +170,7 @@ export function backstopNotes(run, { replaced = false } = {}) {
   const ref = run.html_url ?? `run ${run.id}`;
   return (
     `${BACKSTOP_MARK} for CI run ${ref}. It wakes the assignee once, at this check, only if the Helper misses the run finishing; ` +
-    `the Helper reports the run and clears this monitor when it finishes.${replaced ? " It replaced the assignee's own monitor polling this run." : ""}`
+    `the Helper reports the run when it finishes, and clears this monitor once the assignee's run for that report has started.${replaced ? " It replaced the assignee's own monitor polling this run." : ""}`
   ).slice(0, 500);
 }
 
@@ -297,6 +303,9 @@ export function runnerProblemMessage({ run, runner }) {
 // Issues the CI-run check reads: an agent that waits on CI leaves its issue in
 // any of these. Only those touched in the last few days: an older wait is stale.
 const CI_STATUSES = "todo,in_progress,in_review,blocked";
+// The statuses Paperclip's disposition guard looks at: an issue in one, owned by an agent,
+// with no live path when a run ends (or loses its last one) gets a disposition repair.
+const GUARDED = new Set(["todo", "in_progress"]);
 // How long a run a held issue waits on, seen still going, isn't asked about again.
 const HELD_RUN_TTL_MS = 60_000;
 const CI_LOOKBACK_MS = 3 * 24 * 60 * 60_000;
@@ -529,6 +538,7 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
     const last = ciScanAt.get(companyId);
     if (last && now() - last < stallMs) return;
     ciScanAt.set(companyId, now());
+    await checkReportLoops(companyId, agents).catch((err) => log.warn("watchdog: the CI report recovery-loop check failed", { error: err.message }));
     ciRuns.clear();
     runnerScans.clear();
     // Every agent's issue quiet for the stall window. Not only those with no execution
@@ -675,9 +685,19 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
     // Pushed since: that push's own run is what counts now.
     if (!dispatchedOnDefault && (await headMoved(found.repo, run)) === true) return silent("its branch or pull request has moved on");
     const reruns = records.get(record.ciRerun(found.repo, run))?.count ?? 0;
+    // The monitor that watches this run: on a held issue, or one in neither todo nor in
+    // progress, it is cleared in the same step as the report (Paperclip's disposition
+    // guard looks at neither; a hold's release wakes the agent). On an issue in todo or in
+    // progress it is left standing until the agent's run
+    // for the report has started (settleReports): cleared with the report, the issue would
+    // have no live path while the report's wake is queued, Paperclip would take its previous
+    // run's ending up again as one without a disposition, and the wake would start as that
+    // run's disposition repair (an episode that already counts one attempt) rather than an
+    // ordinary run.
     // The policy is replaced whole: read it again now, so nothing changed meanwhile is overwritten.
     let clearMonitor;
-    let cleared = null; // the monitor cleared with the report
+    let cleared = null; // the monitor cleared with the report (a held issue)
+    let kept = null; // the monitor left standing until the agent's run starts
     if (monitorDue) {
       const fresh = await api.request("GET", `/api/issues/${issue.id}`).catch(() => null);
       const freshMonitor = fresh?.executionState?.monitor;
@@ -686,8 +706,10 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
         return silent("the agent's monitor changed while the report was prepared");
       }
       if (monitorPending(freshMonitor, now())) {
-        clearMonitor = withoutMonitor(fresh.executionPolicy);
-        cleared = freshMonitor;
+        if (fresh.executionBlocker || !GUARDED.has(fresh.status)) {
+          clearMonitor = withoutMonitor(fresh.executionPolicy);
+          cleared = freshMonitor;
+        } else kept = freshMonitor;
       }
     }
     const backstopKey = record.ciBackstop(issue);
@@ -696,19 +718,39 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
       full,
       key,
       agent,
-      ciMessage({ run, jobs: found.jobs, reruns }),
-      { reason: "CI run finished", repo: found.repo, run: run.id, conclusion: run.conclusion, ...(cleared && isBackstop(cleared) ? { backstopCleared: true } : {}) },
+      ciMessage({ run, jobs: found.jobs, reruns }) + (kept ? keptNote(kept, replaced) : ""),
+      {
+        reason: "CI run finished", repo: found.repo, run: run.id, conclusion: run.conclusion,
+        ...(cleared && isBackstop(cleared) ? { backstopCleared: true } : {}), ...(kept ? { monitorKept: isBackstop(kept) ? "backstop" : "agent's" } : {}),
+      },
       { loopExempt: true, ...(clearMonitor !== undefined ? { patch: { executionPolicy: clearMonitor }, patchNote: clearedNote(cleared, replaced) } : {}) },
     );
     if (posted) {
       stats.ciReports += 1;
+      reported(key, issue, companyId, found);
       if (cleared && isBackstop(cleared) && records.has(backstopKey)) {
         records.delete(backstopKey);
+        state.touch();
+      }
+      if (kept) {
+        records.set(record.ciClear(issue), {
+          count: 1, at: now(), companyId, identifier: issue.identifier ?? null, agentId: assignee, run: `${found.repo}#${run.id}`,
+          notes: kept.notes ?? null, backstop: isBackstop(kept),
+        });
         state.touch();
       }
       // Posted behind a hold (saved there): the hold's release delivers it.
       if (full.executionBlocker) heldScanSoon(companyId);
     }
+  }
+
+  // What a report's record keeps beyond its count, for the recovery-loop check
+  // (checkReportLoops): whose report it was, and the run and its conclusion.
+  function reported(key, issue, companyId, found) {
+    const r = records.get(key);
+    if (!r) return;
+    records.set(key, { ...r, companyId, agentId: issue.assigneeAgentId, repo: found.repo, run: String(found.run.id), conclusion: found.run.conclusion ?? null });
+    state.touch();
   }
 
   // The watchdog's backstop is a safety net: it fires only if the report never comes.
@@ -839,6 +881,7 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
     );
     if (!posted) return null;
     stats.ciReports += 1;
+    reported(key, issue, companyId, found);
     if (records.delete(backstopKey)) state.touch();
     return "posted";
   }
@@ -862,6 +905,20 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
     );
   }
 
+  // What the report adds when it leaves the monitor standing until the agent's run starts.
+  function keptNote(monitor, replaced) {
+    if (!isBackstop(monitor)) {
+      return "\n\nYour Paperclip monitor for this run is cleared once this run of yours has started: it would only have woken you to find the run finished. Leave it to the Helper.";
+    }
+    return (
+      "\n\nThe Helper's backstop monitor for this run is cleared once this run of yours has started. Leave it to the Helper." +
+      (replaced
+        ? " It had replaced your own monitor polling the run: to wait on CI, name the run in your last comment and end your run, " +
+          "without a monitor; the Helper keeps one for you and wakes you when the run finishes."
+        : "")
+    );
+  }
+
   // The issue's execution policy without its monitor (Paperclip replaces the policy
   // whole and clears the monitor when it's gone); undefined when there's no policy.
   function withoutMonitor(policy) {
@@ -878,6 +935,7 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
   // updatedAt moves with every comment, run and monitor change), and its run looked
   // up once then.
   async function checkBackstops(companyId, agents) {
+    await settleReports(companyId);
     if (!backstopMs) return;
     const issues = (await listIssues(api, companyId, CI_STATUSES)).filter(
       (i) => i.assigneeAgentId && now() - ts(i.updatedAt) < CI_LOOKBACK_MS,
@@ -1001,6 +1059,244 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
     }
     stats.ciBackstops = (stats.ciBackstops ?? 0) + 1;
     log("watchdog: scheduled a CI backstop monitor", { ...extra, nextCheckAt: next.nextCheckAt, maxAttempts: next.maxAttempts ?? null });
+  }
+
+  // ---------------------------------------------------------------- a monitor left with a report
+
+  // The monitor a report left standing (checkCiIssue) is cleared once the agent's run for
+  // the report has started: a run going is a live path, so clearing it then gives
+  // Paperclip's disposition guard nothing to repair. Also once that run has ended (the
+  // agent had its turn; what it left is the guard's to judge from its own run, unless it
+  // now waits on a newer run, which the backstop pass moves the monitor to), and once the
+  // issue has left in progress or changed hands. While no run has started, the watchdog's
+  // backstop is brought forward to a stall window from now after a stall window, so a
+  // report whose wake never started is followed by the backstop's within minutes. Left
+  // alone on a held issue (the release decides), and forgotten once the monitor is gone
+  // or replaced. Every tick.
+  async function settleReports(companyId) {
+    for (const [key, rec] of [...records.entries()]) {
+      if (!key.startsWith("ci-clear:") || rec?.companyId !== companyId) continue;
+      try {
+        await settleReport(key, rec);
+      } catch (err) {
+        log.warn("watchdog: couldn't settle the monitor of a reported CI run", { issue: rec.identifier ?? key.slice(9), error: err.message });
+      }
+    }
+  }
+
+  async function settleReport(key, rec) {
+    const id = key.slice("ci-clear:".length);
+    const issue = { id, identifier: rec.identifier ?? id, assigneeAgentId: rec.agentId };
+    const forget = () => {
+      records.delete(key);
+      state.touch();
+    };
+    const full = await api.request("GET", `/api/issues/${id}`).catch((err) => (err?.status === 404 ? false : null));
+    if (full === null) return; // next tick
+    if (!full) return forget();
+    const monitor = full.executionState?.monitor;
+    const same = (m) => monitorPending(m, now()) && String(m.notes ?? "") === String(rec.notes ?? "");
+    if (!same(monitor) || !full.executionPolicy?.monitor) return forget(); // cleared, fired or replaced
+    if (full.executionBlocker) return; // a hold: its release decides (7, 22)
+    const at = rec.run.lastIndexOf("#");
+    const found = { repo: rec.run.slice(0, at), run: { id: rec.run.slice(at + 1) } };
+    const extra = { issue: issue.identifier, repo: found.repo, run: found.run.id, monitor: rec.backstop ? "backstop" : "agent's" };
+    let why = null;
+    if (full.status !== "in_progress") why = `the issue is ${full.status}`;
+    else if (full.assigneeAgentId !== rec.agentId || full.assigneeUserId) why = "the issue changed hands";
+    else {
+      const runs = await api.request("GET", `/api/issues/${id}/runs`).catch(() => null);
+      if (!Array.isArray(runs)) return;
+      // The run the report's wake started: the assignee's on the issue, made after the report.
+      const since = runs.filter((r) => onIssue(id)(r) && r.agentId === rec.agentId && r.startedAt && ts(r.createdAt ?? r.startedAt) >= rec.at - 5_000);
+      if (since.some((r) => ACTIVE_RUN.has(r.status))) why = "the agent's run for the report has started";
+      else if (since.length) {
+        if (rec.backstop && (await waitsOnNewer(id, rec.agentId, found.run.id))) return; // the backstop pass moves it
+        why = "the agent's run for the report has ended";
+      } else {
+        if (rec.backstop && !rec.pulled && now() - rec.at >= stallMs) {
+          await pullBackstop(issue, found, "no run has started for the report");
+          records.set(key, { ...rec, pulled: true });
+          state.touch();
+        }
+        return;
+      }
+    }
+    if (config.dryRun) {
+      if (!dryRunSeen.has(`${key}:clear`)) {
+        dryRunSeen.add(`${key}:clear`);
+        log("watchdog: would clear the monitor of a reported CI run (dry run)", { ...extra, reason: why });
+      }
+      return;
+    }
+    // The policy is replaced whole: read it again now, so nothing changed meanwhile is overwritten.
+    const fresh = await api.request("GET", `/api/issues/${id}`).catch(() => null);
+    if (!fresh || !same(fresh.executionState?.monitor) || !fresh.executionPolicy?.monitor || fresh.executionBlocker) return; // next tick
+    try {
+      await api.request("PATCH", `/api/issues/${id}`, { executionPolicy: withoutMonitor(fresh.executionPolicy) ?? null });
+    } catch (err) {
+      if (pausedRefusal(err)) return log.debug("watchdog: the issue is paused; the reported CI run's monitor is left for now", extra);
+      log.warn("watchdog: Paperclip refused to clear the monitor of a reported CI run", { ...extra, error: err.message });
+      return;
+    }
+    forget();
+    const backstopKey = record.ciBackstop(issue);
+    if (rec.backstop && records.get(backstopKey)?.run === rec.run) {
+      records.delete(backstopKey);
+      state.touch();
+    }
+    log("watchdog: cleared the monitor of a reported CI run", { ...extra, reason: why });
+  }
+
+  // Does the agent now name a newer run that is still going? Then the backstop pass moves
+  // the backstop to it in one step, rather than leaving the issue without one in between.
+  async function waitsOnNewer(issueId, agentId, runId) {
+    const comments = await api.request("GET", `/api/issues/${issueId}/comments?order=desc&limit=10`).catch(() => null);
+    if (!Array.isArray(comments)) return true; // can't tell: next tick
+    const [ref] = runRefs(waitingOn(comments, agentId, null).text);
+    if (!ref || String(ref.id) === String(runId)) return false;
+    const r = await lookupRun(ref, { fresh: true });
+    return r.state === "running" || r.state === "unknown";
+  }
+
+  // ---------------------------------------------------------------- a report's wake that ended in recovery
+
+  // A report whose wake still ended in Paperclip's disposition repair (an issue reported on
+  // before the change above, or a repair from another cause): the repair runs out of
+  // attempts ("unchanged_source_state_exhausted"), the agent's own attempt to hand the
+  // issue back is refused ("disposition_recovery_retry_stale", 409), and the issue is
+  // parked: blocked for the board, or in review with a card asking the board to "restore
+  // normal execution" (in review without such a card is left: the agent may have handed
+  // it on properly). Nothing failed, but nothing moves until the board does. What the
+  // board does is a status change: back to in progress at a board approval stage (changes
+  // requested, which returns it to the agent), otherwise to todo with the agent as
+  // assignee, with a comment naming the CI run; that wakes the agent for an ordinary run.
+  // The watchdog does it once per issue and report, when the issue it reported on is
+  // parked so (blocked or in review), still the agent's or returning to it, quiet a
+  // minute with nothing running, no hold and no open blocker, and one of those two codes
+  // appears in a comment since the report. The agent's cards since are named as needing
+  // no answer, and dismissed from the board's inbox. If it ends in recovery again after
+  // that, the board is told once and the issue left. Once per stall window.
+  const LOOP_TEXT = /\b(unchanged_source_state_exhausted|disposition_recovery_retry_stale)\b/;
+  const LOOP_LOOKBACK_MS = 6 * 60 * 60_000;
+  const LOOP_SETTLE_MS = 60_000;
+  const LOOP_STATUSES = new Set(["blocked", "in_review"]);
+
+  async function checkReportLoops(companyId, agents) {
+    const latest = new Map(); // issueId → its latest report (from 1.20.0's records, which say whose it was)
+    for (const [key, rec] of records.entries()) {
+      if (!key.startsWith("ci:") || !(rec?.count > 0) || !rec.agentId || rec.companyId !== companyId) continue;
+      if (now() - (rec.at ?? 0) > LOOP_LOOKBACK_MS) continue;
+      const issueId = key.split(":")[1];
+      const prev = latest.get(issueId);
+      if (!prev || rec.at > prev.at) latest.set(issueId, { ...rec, issueId });
+    }
+    await mapLimit([...latest.values()], CONCURRENCY, async (rep) => {
+      try {
+        await checkReportLoop(rep, companyId, agents);
+      } catch (err) {
+        log.warn("watchdog: the CI report recovery-loop check failed for an issue", { issue: rep.issueId, error: err.message });
+      }
+    });
+  }
+
+  async function checkReportLoop(rep, companyId, agents) {
+    const restoreKey = record.ciRestore(rep.issueId, rep.run);
+    const restored = records.get(restoreKey);
+    if (restored?.left) return;
+    const full = await api.request("GET", `/api/issues/${rep.issueId}`).catch(() => null);
+    if (!full || full.companyId !== companyId || !LOOP_STATUSES.has(full.status)) return;
+    if (now() - ts(full.updatedAt) < LOOP_SETTLE_MS) return;
+    const since = restored?.at ?? rep.at;
+    const comments = await api.request("GET", `/api/issues/${rep.issueId}/comments?order=desc&limit=30`).catch(() => null);
+    if (!Array.isArray(comments)) return;
+    const hit = comments.find((c) => ts(c.createdAt) > since && LOOP_TEXT.test(String(c.body ?? "")));
+    if (!hit) return;
+    const code = String(hit.body).match(LOOP_TEXT)[1];
+    const who = full.identifier ?? full.id;
+    const stage = full.executionState?.status === "pending" ? full.executionState : null;
+    const owner = full.assigneeAgentId === rep.agentId || stage?.returnAssignee?.agentId === rep.agentId;
+    if (!owner) return; // someone else has it now: not the loop's
+    if (full.executionBlocker) return; // a hold: 7, 18 and 22 release those
+    if ((full.blockedBy ?? []).some((b) => b?.status && !["done", "cancelled"].includes(b.status))) return; // a real blocker
+    const runs = await api.request("GET", `/api/issues/${rep.issueId}/runs`).catch(() => null);
+    if (!Array.isArray(runs) || runs.some(activeOn(rep.issueId))) return; // something is still at it
+    const extra = { issue: who, run: rep.run, repo: rep.repo ?? null, code, status: full.status };
+    if (restored) {
+      // Restored once for this report and back in recovery: the board's.
+      records.set(restoreKey, { ...restored, left: true, at: now() });
+      state.touch();
+      log.warn("watchdog: a CI report's wake ended in recovery again after its restore; left to the board", extra);
+      await noteToBoard(
+        companyId,
+        `${who}: the agent's run after the CI report (run ${rep.run}) ended in Paperclip's disposition repair again (\`${code}\`), after the watchdog restored normal execution once. ` +
+          `Left to you: move the issue to ${stage?.currentParticipant?.type === "user" ? "in progress (changes requested)" : "todo, assigned to the agent,"} with a comment, which starts an ordinary run.`,
+        { issue: who, run: rep.run, code },
+      );
+      return;
+    }
+    const agent = await agentFor(rep.agentId, agents).catch(() => null);
+    if (!agent || asleep(agent)) return;
+    const cards = (await pendingCards(api, rep.issueId).catch(() => []))
+      .filter((c) => c.createdByAgentId === rep.agentId && !c.addresseeAgentId && ts(c.createdAt) > rep.at);
+    // In review, only when the agent asked the board with a card: a review it handed on
+    // properly stays where it is.
+    if (full.status === "in_review" && !cards.length) return;
+    const userStage = stage?.currentParticipant?.type === "user";
+    const comment = restoreMessage({ agent, rep, code, cards });
+    const body = userStage ? { status: "in_progress", comment } : { status: "todo", assigneeAgentId: rep.agentId, comment };
+    if (config.dryRun) {
+      if (!dryRunSeen.has(restoreKey)) {
+        dryRunSeen.add(restoreKey);
+        log("watchdog: would restore normal execution after a CI report's wake ended in recovery (dry run)", { ...extra, to: body.status });
+      }
+      return;
+    }
+    records.set(restoreKey, { count: 1, at: now(), companyId });
+    state.touch();
+    try {
+      await api.request("PATCH", `/api/issues/${rep.issueId}`, body);
+    } catch (err) {
+      if (pausedRefusal(err)) {
+        records.delete(restoreKey); // a paused task: try again later
+        state.touch();
+        return log.debug("watchdog: the issue is paused; restoring normal execution postponed", extra);
+      }
+      records.set(restoreKey, { count: 1, at: now(), companyId, left: true });
+      state.touch();
+      log.warn("watchdog: Paperclip refused to restore normal execution after a CI report's wake ended in recovery", { ...extra, error: err.message });
+      await noteToBoard(
+        companyId,
+        `${who}: the agent's run after the CI report (run ${rep.run}) ended in Paperclip's disposition repair (\`${code}\`), and Paperclip refused the watchdog's restore (${err.message}). ` +
+          `Left to you: move the issue to ${userStage ? "in progress (changes requested)" : "todo, assigned to the agent,"} with a comment, which starts an ordinary run.`,
+        { issue: who, run: rep.run, code },
+      );
+      return;
+    }
+    stats.ciLoopsRestored = (stats.ciLoopsRestored ?? 0) + 1;
+    log("watchdog: restored normal execution after a CI report's wake ended in recovery", { ...extra, to: body.status, cards: cards.length });
+    // The cards asked the board to restore it: taken off the board's inbox (personal to the
+    // key's user; the agent withdraws them).
+    for (const card of cards) {
+      await api.request("POST", `/api/companies/${companyId}/inbox-dismissals`, { itemKey: `attention:interaction:${card.id}` })
+        .catch((err) => log.debug("watchdog: couldn't dismiss a card from the board's inbox", { issue: who, card: card.id, error: err.message }));
+    }
+  }
+
+  function restoreMessage({ agent, rep, code, cards }) {
+    const result = rep.conclusion ? ` with **${rep.conclusion}**` : "";
+    const next = rep.conclusion === "success"
+      ? "carry on from where you were waiting on it (resubmit, or the next step)"
+      : FAILED.has(rep.conclusion)
+        ? "look at its failed jobs and continue: fix what your change broke, or say why it isn't yours"
+        : "carry on from its result";
+    const named = cards.length ? ` Your card${cards.length > 1 ? "s" : ""} ${cards.map((c) => String(c.id).slice(0, 8)).join(", ")} need${cards.length > 1 ? "" : "s"} no answer: withdraw ${cards.length > 1 ? "them" : "it"}.` : "";
+    return (
+      `${agentMention(agent)} normal execution is restored. After the watchdog reported CI run ${rep.run}, which finished${result}, Paperclip ran you as a disposition repair, ` +
+      `and the repair ended with \`${code}\`. That was Paperclip's recovery, not your work: nothing failed. Now ${next}.${named} ` +
+      "Don't call Paperclip's recovery API for this." +
+      `\n\n${WATCHDOG_SIGNATURE}`
+    );
   }
 
   // Clears the watchdog's backstop from an issue it no longer fits, without a comment

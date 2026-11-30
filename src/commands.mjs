@@ -1121,6 +1121,7 @@ export async function status(ctx, { clearProblems: clear = false } = {}) {
         counted(w.questions, "undelivered question card routed", "undelivered question cards routed"),
         counted(w.ciReports, "finished CI run reported", "finished CI runs reported"),
         counted(w.ciReruns, "flaky CI run re-run", "flaky CI runs re-run"),
+        counted(w.ciLoopsRestored, "CI report's wake taken out of Paperclip's recovery", "CI reports' wakes taken out of Paperclip's recovery"),
         w.ciBackstops || w.ciBackstopsPulled
           ? `${counted(w.ciBackstops, "CI backstop monitor scheduled", "CI backstop monitors scheduled") ?? "no CI backstop monitors scheduled"}${w.ciBackstopsPulled ? ` (${w.ciBackstopsPulled} brought forward for a finished run left unreported)` : ""}`
           : null,

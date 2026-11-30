@@ -149,7 +149,7 @@ function runService(env, extraEnv = {}) {
   return { child, lines, exited, waitFor };
 }
 
-test("the service refuses to start beside a running helper, and starts at once after a clean stop", async (t) => {
+test("the service refuses to start beside a running helper", async (t) => {
   const env = await setup();
   t.after(env.close);
   const statusFile = path.join(env.dataDir, "status.json");
@@ -165,9 +165,18 @@ test("the service refuses to start beside a running helper, and starts at once a
   clearInterval(beat);
   assert.ok(second.lines.some((l) => /another Paperclip Helper is already running on this data directory/.test(l.msg)), JSON.stringify(second.lines));
   assert.ok(!second.lines.some((l) => l.msg === "paperclip helper starting"), "it stopped before starting anything");
+});
 
-  // Now no other helper: this one starts, and its clean stop is marked.
-  fs.rmSync(statusFile);
+// Windows has no SIGTERM: Node ends a child there at once, without running its handler,
+// so the clean stop this needs can't be sent. The service itself runs in a Linux container.
+const NO_SIGTERM = process.platform === "win32" && "Windows has no SIGTERM to stop the service cleanly";
+
+test("the service starts at once after a clean stop", { skip: NO_SIGTERM }, async (t) => {
+  const env = await setup();
+  t.after(env.close);
+  const statusFile = path.join(env.dataDir, "status.json");
+
+  // No other helper: this one starts, and its clean stop is marked.
   const first = runService(env);
   t.after(() => first.child.kill("SIGKILL"));
   await first.waitFor(/^paperclip helper starting$/);

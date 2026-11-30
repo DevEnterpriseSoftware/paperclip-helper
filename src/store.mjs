@@ -12,7 +12,7 @@ export function readJson(file, fallback) {
       // Keep the unreadable file for inspection rather than silently losing it.
       const aside = `${file}.corrupt-${Date.now()}`;
       try {
-        fs.renameSync(file, aside);
+        rename(file, aside);
       } catch {}
       return fallback;
     }
@@ -24,7 +24,35 @@ export function writeJson(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp-${process.pid}`;
   fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  try {
+    rename(tmp, file);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
+// fs.renameSync, retried on Windows. There a rename fails with EPERM, EACCES or EBUSY
+// while another process has either file open without letting it be deleted (an
+// antivirus scanning a file just written, the search indexer), for a moment. So it is
+// tried again, waiting a little longer each time, for up to about two seconds, as npm
+// does (graceful-fs). Elsewhere, and for any other error, it fails at once.
+const BUSY = new Set(["EPERM", "EACCES", "EBUSY"]);
+const RENAME_WAITS_MS = [10, 20, 40, 80, 160, 320, 640, 1000];
+
+export function rename(from, to, { platform = process.platform, renameSync = fs.renameSync, sleep = sleepSync } = {}) {
+  for (let i = 0; ; i += 1) {
+    try {
+      return renameSync(from, to);
+    } catch (err) {
+      if (platform !== "win32" || !BUSY.has(err?.code) || i >= RENAME_WAITS_MS.length) throw err;
+      sleep(RENAME_WAITS_MS[i]);
+    }
+  }
+}
+
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
 // A bounded map of key → timestamp-ish records, kept in memory and saved on demand.

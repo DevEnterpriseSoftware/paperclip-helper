@@ -107,7 +107,7 @@
 //    run finishes. A monitor that has fired, timed out or used up its attempts
 //    won't fire again, and a wake that hasn't started within the stall window may
 //    never start, so neither holds the report back; nor does a monitor whose notes
-//    name the run, which is cleared in the same step as the report. With
+//    name the run, which is cleared once the report has woken the agent. With
 //    WATCHDOG_CI_RUNS on and a GitHub token, once that run has finished and the
 //    agent hasn't run on the issue since, the watchdog comments with the result,
 //    which wakes it. With WATCHDOG_CI_RERUN_JOBS set, a run whose failed jobs all
@@ -123,8 +123,15 @@
 //    watchdog's own, WATCHDOG_CI_BACKSTOP_MIN out (a backstop): Paperclip's
 //    disposition guard counts it as a live path, so the agent isn't woken to
 //    "repair" its wait nor the issue escalated to the board. It replaces an agent's
-//    monitor polling the run, leaves any other monitor alone, and is cleared in the
-//    same step as the report; it fires only if the report never comes.
+//    monitor polling the run, leaves any other monitor alone, and fires only if the
+//    report never comes. A monitor that watches the run (the backstop, or the agent's
+//    own) is cleared once the agent's run for the report has started (or ended), not
+//    with the report, so the report's wake is an ordinary run and not a disposition
+//    repair; on a held issue, or one in neither todo nor in progress, it goes with the
+//    report as before. A report's wake that ended in Paperclip's recovery anyway (the
+//    issue parked for the board after "unchanged_source_state_exhausted" or
+//    "disposition_recovery_retry_stale") is restored once: back to the agent with a
+//    status change and a comment naming the run, as the board would.
 //
 // 12. Answers that reach nobody (board-held.mjs). An agent asked you with a card
 //    and you answered it while the issue waited on your review, so Paperclip
@@ -327,6 +334,8 @@ const record = {
   ciRerun: (repo, run) => `ci-rerun:${repo}#${run.id}`, // re-runs of a run's flaky failed jobs: { count, at }
   ciRerunFail: (repo, run) => `ci-rerun-fail:${repo}#${run.id}`, // GitHub refused a re-run, reported once
   ciBackstop: (issue) => `ci-backstop:${issue.id}`, // the watchdog's backstop monitor on the issue: { count, at, run, agentId, replaced, monitor } (monitor: as scheduled, for a release to put back)
+  ciClear: (issue) => `ci-clear:${issue.id}`, // a monitor left standing with a CI run's report, cleared once the agent's run for it has started: { count, at, companyId, identifier, agentId, run, notes, backstop, pulled }
+  ciRestore: (issueId, runId) => `ci-restore:${issueId}:${runId}`, // the one restore of normal execution after a CI report's wake ended in recovery: { count, at, companyId, left }
   answer: (card) => `answer:${card.id}`, // the return of an issue whose card you answered on your review
   escalated: (issue) => `escalated:${issue.id}`, // returns of reviews Paperclip escalated to you, per issue
   escalatedSeen: (issue, decisionId) => `escalated-seen:${issue.id}:${decisionId ?? "?"}`, // one return per escalation, or its report
@@ -354,7 +363,7 @@ export function createWatchdog(outerCtx, state, deps = {}) {
   const stats = {
     ticks: 0, lastTickAt: null, lastTickMs: null, nudges: 0, heals: 0, stuck: 0, retries: 0, releases: 0, deadLinks: 0, questions: 0,
     ciReports: 0, ciReruns: 0, ciBackstops: 0, ciBackstopsPulled: 0, selfWakes: 0, returned: 0, resumed: 0, limitPauses: 0, limitResumes: 0, reopened: 0, wipes: 0, pausedHolds: 0,
-    runnerProblems: 0, readyNotes: 0, worktreeLinkNotes: 0, unstartedHolds: 0, suppressedRepairs: 0, lastError: null,
+    runnerProblems: 0, readyNotes: 0, worktreeLinkNotes: 0, unstartedHolds: 0, suppressedRepairs: 0, ciLoopsRestored: 0, lastError: null,
     // The last tick's requests, how many were answered from what the tick had already
     // read, its slowest checks and its slowest kinds of request (for `pch status`).
     lastTick: null,

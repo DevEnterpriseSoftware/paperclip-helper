@@ -289,6 +289,12 @@ export async function startFake({ db = emptyDb(), allowedHosts = null } = {}) {
       const c = db.companies.find((x) => x.id === m[1]);
       return c ? send(200, c) : send(404, { error: "Company not found" });
     }
+    // Paperclip's inbox dismissals (routes/inbox-dismissals.ts): a board user's own, per item key.
+    if ((m = p.match(/^\/api\/companies\/([^/]+)\/inbox-dismissals$/)) && req.method === "POST") {
+      if (!/^(approval|join|run|attention):.+$/.test(String(body?.itemKey ?? ""))) return send(400, { error: "Unsupported inbox item key" });
+      db.dismissals = [...(db.dismissals ?? []), { companyId: m[1], ...body }];
+      return send(201, { itemKey: body.itemKey, kind: body.kind ?? "dismiss" });
+    }
     if ((m = p.match(/^\/api\/companies\/([^/]+)\/agents$/))) {
       // Like Paperclip (services/agents.ts list): terminated agents are left out.
       return send(200, db.agents.filter((a) => a.companyId === m[1] && a.status !== "terminated"));
@@ -531,6 +537,7 @@ export async function startFake({ db = emptyDb(), allowedHosts = null } = {}) {
         if (body.blockedByIssueIds) issue.blockedBy = body.blockedByIssueIds.map((id) => ({ id }));
         // A reassignment on its own: the stage and the hold stay as they are.
         if ("assigneeAgentId" in body && !workflowAssigned) Object.assign(issue, { assigneeAgentId: body.assigneeAgentId, assigneeUserId: body.assigneeAgentId ? null : issue.assigneeUserId });
+        let monitorCleared = false;
         if ("executionPolicy" in body) {
           // Like Paperclip's applyMonitorTransition: a policy sent without its monitor clears it ("manual").
           const had = issue.executionPolicy?.monitor;
@@ -577,6 +584,7 @@ export async function startFake({ db = emptyDb(), allowedHosts = null } = {}) {
           if (had && !asked && issue.executionState?.monitor) {
             issue.executionState = { ...issue.executionState, monitor: { ...issue.executionState.monitor, status: "cleared", clearReason: "manual", nextCheckAt: null } };
           }
+          monitorCleared = Boolean(had && !asked);
         }
         // A status Paperclip doesn't keep a monitor in clears it (monitorClearReasonForIssue).
         if (issue.executionPolicy?.monitor && !["in_progress", "in_review"].includes(issue.status)) {
@@ -595,6 +603,22 @@ export async function startFake({ db = emptyDb(), allowedHosts = null } = {}) {
         const patchComment = body.comment ? boardComment(issue, body.comment, "patch", who) : null;
         if (patchComment) db.comments.push(patchComment);
         issue.updatedAt = new Date().toISOString();
+        // Paperclip's disposition guard (services/recovery/service.ts, with db.dispositionGuard):
+        // a monitor cleared from an issue in todo or in progress, assigned to an agent, with
+        // nothing running or queued there and the last run succeeded, leaves that run's
+        // ending without a live path, and the guard queues its disposition repair at once.
+        // A comment's wake in the same update joins that run (one wake per agent and issue),
+        // so the agent starts as the repair. Seen on 2026.1117.0: the CI report's wake started
+        // with wake reason issue_disposition_repair and the previous run's episode, 1/2.
+        if (db.dispositionGuard && monitorCleared && ["todo", "in_progress"].includes(issue.status) && issue.assigneeAgentId && !issue.assigneeUserId) {
+          const list = db.issueRuns[issue.id] ?? [];
+          const going = list.some((r) => ["queued", "running", "scheduled_retry"].includes(r.status));
+          const last = list.reduce((a, r) => (!a || Date.parse(r.finishedAt ?? r.createdAt ?? 0) > Date.parse(a.finishedAt ?? a.createdAt ?? 0) ? r : a), null);
+          if (!going && last?.status === "succeeded") {
+            db.dispositionRepairs = [...(db.dispositionRepairs ?? []), { issueId: issue.id, sourceRunId: last.runId ?? last.id, withComment: Boolean(body.comment) }];
+            wakeAssignee(issue, "issue_disposition_repair");
+          }
+        }
         if (patchComment && !body.status && heldForReconciliation(issue)) saveBehindHold(issue, patchComment, body.comment);
         else if (body.comment) wakeAssignee(issue, "issue_commented");
         else if (issue.status === "todo" && (before === "blocked" || before === "backlog")) wakeAssignee(issue, "issue_status_changed");

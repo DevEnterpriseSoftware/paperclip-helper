@@ -49,6 +49,14 @@ function waitingOnCi(env, { status = "in_progress", comment = `Pushed c0de1234. 
 const finish = (env, run, conclusion = "success") => Object.assign(run, { status: "completed", conclusion, updated_at: new Date(env.clock.now).toISOString() });
 const helperComments = (db, issue) => db.comments.filter((c) => c.issueId === issue.id && !c.authorAgentId);
 const monitorPatches = (db, issue) => db.patches.filter((p) => p.issueId === issue.id && p.body.executionPolicy !== undefined);
+// The agent's run for the report: made and started now (the report's wake), going or ended.
+function reportRun(env, issue, agentId, { status = "running" } = {}) {
+  const at = new Date(env.clock.now).toISOString();
+  const run = { runId: uuid(), agentId, status, createdAt: at, startedAt: at, ...(status === "running" ? {} : { finishedAt: at }) };
+  env.db.issueRuns[issue.id].unshift(run);
+  issue.updatedAt = at;
+  return run;
+}
 
 // ---------------------------------------------------------------- pure helpers
 
@@ -156,7 +164,7 @@ test("no backstop for a run already finished, an issue not in progress, a run ou
   assert.equal(d.issue.executionState, undefined);
 });
 
-test("the run finishing: one wake, without waiting out the stall window, and the backstop cleared in the same step", async (t) => {
+test("the run finishing: one wake, without waiting out the stall window; the backstop stands until the agent's run for it starts", async (t) => {
   const env = await watchdogEnv(t);
   const { carla, issue, run, stages } = waitingOnCi(env);
   await env.watchdog.tick();
@@ -169,14 +177,26 @@ test("the run finishing: one wake, without waiting out the stall window, and the
   const posted = helperComments(env.db, issue);
   assert.equal(posted.length, 1, "reported at once: nothing else will notice the run finished");
   assert.ok(posted[0].body.startsWith(`[@Carla](agent://${carla.id}) the CI run you were waiting on has finished`));
-  assert.match(posted[0].body, /The Helper's backstop monitor for this run was cleared\./);
+  assert.match(posted[0].body, /The Helper's backstop monitor for this run is cleared once this run of yours has started\./);
   assert.doesNotMatch(posted[0].body, /replaced your own monitor/);
-  const last = env.db.patches.at(-1).body;
-  assert.ok(last.comment, "the clearing travels with the comment");
-  assert.deepEqual(last.executionPolicy, { stages });
+  assert.equal(monitorPatches(env.db, issue).length, 1, "the report is a comment alone: the monitor stays a live path");
+  assert.equal(issue.executionState.monitor.status, "scheduled");
+  assert.ok(env.state.nudges.has(`ci-clear:${issue.id}`));
+  assert.equal(env.watchdog.stats.ciReports, 1);
+
+  env.later(1);
+  await env.watchdog.tick();
+  assert.equal(issue.executionState.monitor.status, "scheduled", "no run yet: left standing");
+
+  reportRun(env, issue, carla.id);
+  env.later(1);
+  await env.watchdog.tick();
+  const clear = monitorPatches(env.db, issue).at(-1).body;
+  assert.deepEqual(clear, { executionPolicy: { stages } }, "cleared once the run is going, without a word");
   assert.equal(issue.executionState.monitor.status, "cleared");
   assert.ok(!env.state.nudges.has(`ci-backstop:${issue.id}`));
-  assert.equal(env.watchdog.stats.ciReports, 1);
+  assert.ok(!env.state.nudges.has(`ci-clear:${issue.id}`));
+  assert.ok(env.logs.some((l) => l.msg === "watchdog: cleared the monitor of a reported CI run" && l.reason === "the agent's run for the report has started"));
 
   for (const min of [1, 4, 10]) {
     env.later(min);
@@ -235,7 +255,11 @@ test("an agent's own backstop on the run (hours out) stands, and is cleared with
   finish(env, run);
   await env.watchdog.tick();
   assert.equal(helperComments(env.db, issue).length, 1);
-  assert.match(helperComments(env.db, issue)[0].body, /Your Paperclip monitor for this run was cleared/);
+  assert.match(helperComments(env.db, issue)[0].body, /Your Paperclip monitor for this run is cleared once this run of yours has started/);
+  assert.equal(issue.executionState.monitor.status, "scheduled");
+  reportRun(env, issue, issue.assigneeAgentId);
+  env.later(1);
+  await env.watchdog.tick();
   assert.equal(issue.executionState.monitor.status, "cleared");
 });
 
@@ -349,6 +373,7 @@ const keptLines = (env) => env.logs.filter((l) => l.msg === "watchdog: a hold on
 test("a hold behind the repair the backstop suppressed is kept while CI runs, and released with the run's report once it finishes: one wake", async (t) => {
   const env = await watchdogEnv(t);
   env.db.simulateWakes = true;
+  env.db.dispositionGuard = true;
   const w = waitingOnCi(env);
   const { issue } = w;
   await env.watchdog.tick();
@@ -389,6 +414,7 @@ test("a hold behind the repair the backstop suppressed is kept while CI runs, an
   assert.equal(issue.executionPolicy?.monitor ?? null, null);
   assert.equal(env.db.interrupts.length, 1, "the saved report delivered");
   assert.equal(wakesOf(env, w).length, 1, "exactly one wake, carrying the result");
+  assert.equal((env.db.dispositionRepairs ?? []).length, 0, "an ordinary wake: the held issue's backstop went with the report, behind the hold");
   assert.ok(!env.state.nudges.has(`ci-backstop:${issue.id}`));
   assert.equal([...env.state.nudges.entries()].filter(([k]) => k.startsWith("unstarted-follow-up:")).length, 0, "no follow-up on top");
   const note = env.logs.find((l) => l.msg === "watchdog: a note for the board" && /released it/.test(l.text));
@@ -554,7 +580,7 @@ test("a comment after the run finished that still waits on it doesn't count as s
   assert.equal(more.length, 0);
   assert.ok(report, "reported, not left to the backstop hours later");
   assert.match(report.body, /\*\*failure\*\*/);
-  assert.equal(w.issue.executionState.monitor.status, "cleared", "the backstop cleared with it");
+  assert.equal(w.issue.executionState.monitor.status, "scheduled", "the backstop stands until the agent's run for it starts");
 });
 
 test("a run started after the finish that only says it still waits doesn't count as seen either", async (t) => {
