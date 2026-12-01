@@ -499,6 +499,27 @@ const PAUSE_STUCK_MS = 15 * 60_000;
 // Ticks an agent may stay busy (its runs keep it from being paused) before the log says so.
 const LONG_WAIT_TICKS = 30;
 
+// What usually holds a pause, for the board (watchdog 15's stuck-pause check says the same).
+export const PAUSE_HOLDERS =
+  "What usually holds a pause: an old run whose recorded process id or process group now belongs to another process " +
+  "(common after the host, or WSL, restarted: Paperclip compares start times only when the run recorded one, and never for a group); " +
+  "a cancelled run that started but has no process id and no acknowledged cancellation; " +
+  "a cancelled run on a remote environment (SSH, a sandbox) whose lease has no stop receipt; " +
+  "a process still alive in an old run's process group; or a workspace lease whose clean-up failed. " +
+  "Resuming again, Paperclip's lifecycle retry and restarting Paperclip don't help until that run or lease is dealt with. " +
+  'The troubleshooting guide\'s "A pause that never finishes" shows how to find which.';
+
+// Is this agent's pause one the usage-limit check made (and so watches and reports itself)?
+// One of the company's limit records holds it, with the same pause time.
+export function limitPaused(records, companyId, agent) {
+  for (const [key, r] of records.entries()) {
+    if (!key.startsWith(`limit:${companyId}:`)) continue;
+    const entry = r?.paused?.[agent?.id];
+    if (entry && Math.abs(ts(agent.pausedAt) - ts(entry.pausedAt)) <= PAUSE_MATCH_MS) return true;
+  }
+  return false;
+}
+
 const names = (list) => list.join(", ");
 // The holds Paperclip keeps an agent paused by (2026.10: lifecycleHolds; earlier: its pauseReason).
 const holdsOf = (agent) => (Array.isArray(agent?.lifecycleHolds) ? agent.lifecycleHolds : agent?.pauseReason ? [agent.pauseReason] : []);
@@ -854,10 +875,7 @@ export function createLimitCheck({ api, config, log, records, state, now, stats,
       (attempts.length ? `, ${Math.max(...attempts)} attempts so far` : "") +
       "). Paperclip retries a pause about once a minute until it can prove that every run the agent has ever had has stopped, " +
       "and each try reads all of those runs: on a long run history that can take gigabytes of memory, enough to crash Paperclip at Node's default heap limit. " +
-      `The resume at the reset can't take effect until the pause finishes. What usually holds a pause: a cancelled run on a remote environment ` +
-      "(SSH, a sandbox) whose lease has no stop receipt, often from an environment no longer in use; a cancelled run with no record of how it stopped; " +
-      "a process still alive in an old run's process group; or a workspace lease whose clean-up failed. " +
-      'The troubleshooting guide\'s "A pause that never finishes" shows how to find which.';
+      `The resume at the reset can't take effect until the pause finishes. ${PAUSE_HOLDERS}`;
     for (const { entry, agent } of slow) {
       entry.pausingNoted = true;
       log.warn("watchdog: Paperclip hasn't finished pausing an agent the watchdog paused", lifecycleOf(agent, entry.name));
@@ -879,7 +897,7 @@ export function createLimitCheck({ api, config, log, records, state, now, stats,
       (errors.length ? `, with the error "${errors.join("; ")}"` : "") +
       ". " +
       (pausing
-        ? `Paperclip hasn't finished pausing ${one ? "it" : "them"}: a pause finishes only once every run and workspace lease the agent has had is stopped and cleaned up, and a resume takes effect only after that, so resuming again won't help. Restarting Paperclip makes it check again; a lease whose clean-up failed has to be cleaned up first.`
+        ? `Paperclip hasn't finished pausing ${one ? "it" : "them"}: a pause finishes only once every run and workspace lease the agent has had is stopped and cleaned up, and a resume takes effect only after that. ${PAUSE_HOLDERS}`
         : `A resume Paperclip accepted usually takes effect within seconds; this one hasn't.`) +
       ` The watchdog keeps watching for a day and says when ${one ? "it is" : "they are"} back.`;
     for (const { entry, agent } of stuck) {

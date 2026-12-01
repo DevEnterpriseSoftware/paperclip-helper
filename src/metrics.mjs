@@ -57,6 +57,7 @@ export const COUNTERS = [
   { key: "readyNotes", label: "PRs reported ready to queue", minutes: 2, from: (s) => s.watchdog?.readyNotes },
   { key: "worktreeLinkNotes", label: "project checkouts with relative worktree links reported", minutes: 15, from: (s) => s.watchdog?.worktreeLinkNotes },
   { key: "selfWakes", label: "agents waking themselves reported", minutes: 15, from: (s) => s.watchdog?.selfWakes },
+  { key: "stuckPauses", label: "unfinished pauses reported", minutes: 15, from: (s) => s.watchdog?.stuckPauses },
   { key: "stuck", label: "wakes stuck behind a stopped run, reported", from: (s) => s.watchdog?.stuck },
   // cost sync
   { key: "costPosts", label: "run costs posted", from: (s) => s.costSync?.posted },

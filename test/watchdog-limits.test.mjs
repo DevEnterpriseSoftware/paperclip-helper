@@ -718,7 +718,7 @@ test("an agent whose pause never finished stays paused after its resume: the boa
   env.clock.at += 6 * MIN;
   await env.watchdog.tick();
   assert.equal(notes().length, 2);
-  assert.match(notes()[1].body, /^Engineer was resumed after the Claude usage limit reset, but Paperclip still shows it paused \(lifecycle state `pausing`\)\. Paperclip hasn't finished pausing it: .*resuming again won't help\. Restarting Paperclip makes it check again.* The watchdog keeps watching for a day and says when it is back\./s);
+  assert.match(notes()[1].body, /^Engineer was resumed after the Claude usage limit reset, but Paperclip still shows it paused \(lifecycle state `pausing`\)\. Paperclip hasn't finished pausing it: .*now belongs to another process \(common after the host, or WSL, restarted.*Resuming again, Paperclip's lifecycle retry and restarting Paperclip don't help until that run or lease is dealt with\..* The watchdog keeps watching for a day and says when it is back\./s);
   assert.ok(env.logs.some((l) => /still paused in Paperclip/.test(l.msg) && l.agent === "Engineer" && l.lifecycleState === "pausing"));
 
   env.clock.at += 30 * MIN;

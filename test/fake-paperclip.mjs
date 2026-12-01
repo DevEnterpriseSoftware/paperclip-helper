@@ -619,6 +619,27 @@ export async function startFake({ db = emptyDb(), allowedHosts = null } = {}) {
             wakeAssignee(issue, "issue_disposition_repair");
           }
         }
+        // Paperclip's recovery on a status change (2026.1117.0, with db.spentRepairs): it looks at
+        // an issue as soon as its status changes, before the update's comment wake is queued. An
+        // issue moved out of blocked to todo or in progress, assigned to an agent, with nothing
+        // queued or going, no monitor and no pending stage, whose latest run was a legacy
+        // disposition repair whose attempts are spent (contextSnapshot.legacyDispositionEpisode:
+        // counted on that run, not on the issue), is blocked for the board again at once.
+        // The comment's wake is queued after that, behind the block.
+        if (db.spentRepairs && before === "blocked" && ["todo", "in_progress"].includes(issue.status) && issue.assigneeAgentId && !issue.assigneeUserId &&
+            !issue.executionPolicy?.monitor && issue.executionState?.status !== "pending") {
+          const list = db.issueRuns[issue.id] ?? [];
+          const last = list.reduce((a, r) => (!a || Date.parse(r.createdAt ?? 0) > Date.parse(a.createdAt ?? 0) ? r : a), null);
+          const episode = last?.contextSnapshot?.legacyDispositionEpisode;
+          if (!list.some((r) => ["queued", "running", "scheduled_retry"].includes(r.status)) && last?.status === "succeeded" && episode && episode.attempt >= episode.maxAttempts) {
+            issue.status = "blocked";
+            db.comments.push({
+              id: crypto.randomUUID(), issueId: issue.id, identifier: issue.identifier, authorAgentId: null, authorUserId: null, authorType: "system", createdAt: new Date(Date.now() + 1).toISOString(),
+              body: "Paperclip exhausted the bounded original-owner disposition repair without a durable source-state change.\n\n- Attempts: 2/2\n- Terminal reason: `unchanged_source_state_exhausted`\n- Recovery owner: board",
+            });
+            db.reEscalations = [...(db.reEscalations ?? []), issue.id];
+          }
+        }
         if (patchComment && !body.status && heldForReconciliation(issue)) saveBehindHold(issue, patchComment, body.comment);
         else if (body.comment) wakeAssignee(issue, "issue_commented");
         else if (issue.status === "todo" && (before === "blocked" || before === "backlog")) wakeAssignee(issue, "issue_status_changed");

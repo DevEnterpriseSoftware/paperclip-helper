@@ -7,6 +7,7 @@ import { minutesAgo, setup } from "./helpers.mjs";
 import { boardCard, ids, uuid } from "./fake-paperclip.mjs";
 import { pull, startFakeGitHub } from "./fake-github.mjs";
 import { createWatchdog } from "../src/watchdog.mjs";
+import { RESTORE_GUARD_MARK } from "../src/ci-runs.mjs";
 
 async function watchdogEnv(t, extra = {}) {
   const gh = await startFakeGitHub();
@@ -20,6 +21,7 @@ async function watchdogEnv(t, extra = {}) {
   // Paperclip's wakes and its disposition guard, as the fake models them.
   env.db.simulateWakes = true;
   env.db.dispositionGuard = true;
+  env.db.spentRepairs = true;
   env.db.issues.push({ id: uuid(), identifier: "ACM-1", companyId: ids.company, status: "todo", updatedAt: minutesAgo(60) });
   return { ...env, gh, clock, watchdog: createWatchdog(env.ctx, env.state), later: (min) => (clock.now += min * 60_000) };
 }
@@ -197,7 +199,11 @@ test("an issue moved to review after the report has the backstop cleared; a dry 
 function endedInRecovery(env, w, { where = "approval", card = true, code = "disposition_recovery_retry_stale", at = 2 } = {}) {
   env.later(3);
   const when = new Date(env.clock.now - at * 60_000).toISOString();
-  wakes(env, w.issue).forEach((r) => Object.assign(r, { status: "succeeded", startedAt: when, finishedAt: when }));
+  // The report's wake ran as Paperclip's repair, its last attempt (counted on the run).
+  wakes(env, w.issue).forEach((r) => Object.assign(r, {
+    status: "succeeded", startedAt: when, finishedAt: when,
+    contextSnapshot: { wakeReason: "issue_disposition_repair", legacyDispositionEpisode: { id: "episode-1", attempt: 2, maxAttempts: 2 } },
+  }));
   const { issue, carla } = w;
   issue.executionPolicy = { stages: w.stages };
   issue.executionState = null;
@@ -249,14 +255,18 @@ test("parked at the board's approval stage after the repair: back to the agent (
   assert.equal(env.db.patches.filter((p) => p.issueId === w.issue.id && p.body.status).length, 1, "once");
 });
 
-test("blocked after the repair ran out of attempts: back to todo, assigned to the agent", async (t) => {
+test("blocked after the repair ran out of attempts: back to in progress with the restore guard, assigned to the agent, and not blocked again", async (t) => {
   const env = await watchdogEnv(t);
   const w = waitingOnCi(env);
   await reported(env, w, "failure");
   endedInRecovery(env, w, { where: "blocked", card: false, code: "unchanged_source_state_exhausted" });
   await env.watchdog.tick();
   const restore = env.db.patches.filter((p) => p.issueId === w.issue.id && p.body.status).at(-1);
-  assert.deepEqual({ status: restore.body.status, assigneeAgentId: restore.body.assigneeAgentId }, { status: "todo", assigneeAgentId: w.carla.id });
+  assert.deepEqual({ status: restore.body.status, assigneeAgentId: restore.body.assigneeAgentId }, { status: "in_progress", assigneeAgentId: w.carla.id });
+  assert.ok(restore.body.executionPolicy.monitor.notes.startsWith(RESTORE_GUARD_MARK));
+  assert.deepEqual(restore.body.executionPolicy.stages, w.stages, "the stages are kept");
+  assert.equal(w.issue.status, "in_progress");
+  assert.equal(env.db.reEscalations, undefined);
   assert.match(restore.body.comment, /finished with \*\*failure\*\*.*look at its failed jobs/s);
   assert.doesNotMatch(restore.body.comment, /card/);
 });
@@ -277,7 +287,7 @@ test("blocked under Paperclip's escalation: restored once, by the escalation's r
   await env.watchdog.tick();
   const restores = env.db.patches.filter((p) => p.issueId === w.issue.id && p.body.status);
   assert.equal(restores.length, 1);
-  assert.equal(restores[0].body.status, "todo");
+  assert.equal(restores[0].body.status, "in_progress");
   assert.match(restores[0].body.comment, /after 2 disposition repairs .*PR #188 \(.*\) is open\. Its latest CI run, ci run 30498202022 \(.*\), finished with \*\*success\*\*/s);
   assert.ok(env.logs.some((l) => l.msg === "watchdog: restored normal execution after Paperclip's disposition repair ran out"));
   assert.ok(!env.logs.some((l) => l.msg === "watchdog: restored normal execution after a CI report's wake ended in recovery"));
@@ -350,5 +360,5 @@ test("back in recovery after the one restore: the board is told once and the iss
   assert.equal(env.db.patches.filter((p) => p.issueId === w.issue.id && p.body.status).length, 1, "not restored twice");
   const notes = env.logs.filter((l) => l.msg === "watchdog: a note for the board" && /ended in Paperclip's disposition repair again/.test(l.text));
   assert.equal(notes.length, 1);
-  assert.match(notes[0].text, /^ACM-192: .*run 30498202022.*Left to you: move the issue to in progress \(changes requested\) with a comment/s);
+  assert.match(notes[0].text, /^ACM-192: .*run 30498202022.*Left to you: a plain move to todo is blocked again at once .*Move it to in review if its work is done, or reassign it, with a comment\./s);
 });

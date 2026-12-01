@@ -174,7 +174,11 @@
 //    it goes back to in_review, which re-wakes the participant. An agent already
 //    paused when the helper starts counts from its pausedAt, else its latest
 //    "agent.paused" activity, else an unknown time; one resumed before the
-//    helper's first look (the activity log again) is swept too.
+//    helper's first look (the activity log again) is swept too. A pause that
+//    Paperclip doesn't finish (stuck-pauses.mjs): an agent still `pausing` 15
+//    minutes on, with no run of its going, is told to the board once per pause,
+//    with whether a resume waits on it and what usually holds a pause; nothing is
+//    changed. The usage-limit check (16) reports its own pauses.
 //
 // 16. Usage limits (limits.mjs). When a plan hits its usage limit (a Claude
 //    account's 5-hour, weekly or spend limit; a ChatGPT plan's limit for Codex, or
@@ -286,6 +290,7 @@ import { createLimitCheck, localZone, RECOGNISERS } from "./limits.mjs";
 import { createStagesCheck } from "./stages.mjs";
 import { findIdentifiers } from "./identifiers.mjs";
 import { createResumeSweep, PARTICIPANT_RECOVERY_CAUSE, reviewParticipantOf } from "./resume.mjs";
+import { createStuckPauseCheck } from "./stuck-pauses.mjs";
 import { createPausedHoldCheck, pausedHoldSteps, pausedHoldWhy } from "./paused-holds.mjs";
 import { createUnstartedHoldCheck } from "./unstarted-holds.mjs";
 import { noteToBoard } from "./board-note.mjs";
@@ -340,6 +345,7 @@ const record = {
   ciClear: (issue) => `ci-clear:${issue.id}`, // a monitor left standing with a CI run's report, cleared once the agent's run for it has started: { count, at, companyId, identifier, agentId, run, notes, backstop, pulled }
   ciRaise: (issue, runKey) => `ci-raise:${issue.id}:${runKey}`, // moves of an issue left in todo to in progress with the backstop, per CI run: { count, at }
   ciRestore: (issueId, runId) => `ci-restore:${issueId}:${runId}`, // the one restore of normal execution after a CI report's wake ended in recovery: { count, at, companyId, left }
+  restoreGuard: (issue) => `restore-guard:${issue.id}`, // the monitor a restore of normal execution left, cleared once the agent's run has started: { count, at, companyId, identifier, agentId, notes }
   escalationRestore: (issueId, actionId) => `escalation-restore:${issueId}:${actionId}`, // the one restore of normal execution after Paperclip escalated a disposition repair that ran out: { count, at, companyId, left }
   answer: (card) => `answer:${card.id}`, // the return of an issue whose card you answered on your review
   escalated: (issue) => `escalated:${issue.id}`, // returns of reviews Paperclip escalated to you, per issue
@@ -347,6 +353,7 @@ const record = {
   cancelledBlocker: (issue, ids) => `cancelled-blocker:${issue.id}:${ids.join(",")}`, // nudges about cancelled blockers
   agentPaused: (agentId) => `agent-paused:${agentId}`, // an agent seen paused: { since, companyId }
   agentResumed: (agentId) => `agent-resumed:${agentId}`, // its resume, while its issues are restored: { since, resumedAt, companyId }
+  stuckPause: (agentId) => `stuck-pause:${agentId}`, // a pause Paperclip hasn't finished, told to the board once: { count, at, companyId, name, pausedAt, noted }
   agentSwept: (agentId) => `agent-swept:${agentId}`, // the last resume whose sweep ended: { resumedAt }, so a restart doesn't sweep it again
   resumeRestore: (issue, commentId) => `resume-restore:${issue.id}:${commentId ?? "?"}`, // the one restore of an issue after a pause's recovery block
   pausedHold: (issue, runId) => `paused-hold:${issue.id}:${runId}`, // a hold from a run a pause cancelled: reported, resolved or left to you, once
@@ -368,7 +375,7 @@ export function createWatchdog(outerCtx, state, deps = {}) {
   const stats = {
     ticks: 0, lastTickAt: null, lastTickMs: null, nudges: 0, heals: 0, stuck: 0, retries: 0, releases: 0, deadLinks: 0, questions: 0,
     ciReports: 0, ciReruns: 0, ciBackstops: 0, ciBackstopsPulled: 0, ciBackstopsRaised: 0, selfWakes: 0, returned: 0, resumed: 0, limitPauses: 0, limitResumes: 0, reopened: 0, wipes: 0, pausedHolds: 0,
-    runnerProblems: 0, readyNotes: 0, worktreeLinkNotes: 0, unstartedHolds: 0, suppressedRepairs: 0, ciLoopsRestored: 0, lastError: null,
+    runnerProblems: 0, readyNotes: 0, worktreeLinkNotes: 0, unstartedHolds: 0, suppressedRepairs: 0, ciLoopsRestored: 0, stuckPauses: 0, lastError: null,
     // The last tick's requests, how many were answered from what the tick had already
     // read, its slowest checks and its slowest kinds of request (for `pch status`).
     lastTick: null,
@@ -387,6 +394,8 @@ export function createWatchdog(outerCtx, state, deps = {}) {
   // 20. Relative worktree links: one note per project checkout.
   const worktreeLinks = createWorktreeLinksCheck({ ctx, records, state, stats, dryRunSeen, noteToBoard });
   const resumes = createResumeSweep({ ctx, records, state, stats, dryRunSeen, record, onSettled: (companyId) => pausedHolds.scanSoon(companyId) });
+  // 15, a pause that doesn't finish (stuck-pauses.mjs): any pause but the usage-limit check's own.
+  const stuckPauses = createStuckPauseCheck({ ctx, records, state, stats, dryRunSeen, record, noteToBoard: (companyId, text, extra) => noteToBoard(ctx, companyId, text, extra) });
   const wakeGuard = createWakeGuard({ ctx, records, state, noteToBoard: (companyId, text, extra) => noteToBoard(ctx, companyId, text, extra) });
   // One log line per issue, rule and decision, for the watchdog's skips (this process).
   const decided = new Set();
@@ -1650,6 +1659,7 @@ export function createWatchdog(outerCtx, state, deps = {}) {
         if ((config.watchdogResumeSweep || config.watchdogResumeSettleMin) && listed) {
           await run("resume sweep", companyId, () => resumes.check(companyId, agents, started));
         }
+        if (listed) await run("stuck pauses", companyId, () => stuckPauses.check(companyId, agents));
         if (config.watchdogClearDeadLinks) {
           await run("dead links", companyId, () => checkDeadLinks(companyId, agents));
           await run("scheduled workspaces", companyId, () => checkScheduledWorkspaces(companyId, agents));
@@ -1658,6 +1668,7 @@ export function createWatchdog(outerCtx, state, deps = {}) {
         await run("paused-run holds", companyId, () => pausedHolds.check(companyId, agents));
         await run("unstarted-hold follow-ups", companyId, () => unstartedHolds.followUp(companyId, agents));
         await run("blocked issues", companyId, () => checkBlocked(companyId, agents));
+        await run("restore guards", companyId, () => ciRunsCheck.settleGuards(companyId));
         await run("hand-offs", companyId, () => checkHandOffs(companyId, agents));
         if (config.watchdogRouteQuestions) await run("question cards", companyId, () => checkQuestions(companyId, agents));
         await run("waiting on you", companyId, () => boardHeld.check(companyId, agents));

@@ -35,6 +35,11 @@ const mins = (ms) => {
   return m < 90 ? `${m} min` : `${Math.round(m / 60)} h`;
 };
 
+// What to do about a pause Paperclip hasn't finished (limits.mjs PAUSE_HOLDERS says the same to the board).
+const PAUSING_STEP =
+  "Resuming again, Paperclip's lifecycle retry or restarting Paperclip won't help until what holds it is dealt with: often an old run whose process id now belongs to another process after a restart, " +
+  'or a cancelled run with no record of stopping. The troubleshooting guide\'s "A pause that never finishes" shows how to find it.';
+
 // One line of a comment, for quoting.
 export function excerpt(text, max = 220) {
   const line = String(text ?? "").replace(/\s+/g, " ").trim();
@@ -105,8 +110,8 @@ export function advise(facts) {
       steps:
         state === "pausing"
           ? [
-              `Paperclip hasn't finished pausing ${who}: a pause finishes only once every run and workspace lease the agent has had is stopped and cleaned up, and the resume takes effect only after that. Resuming again won't help.`,
-              "Restart Paperclip to make it check again; a lease whose clean-up failed has to be cleaned up first.",
+              `Paperclip hasn't finished pausing ${who}: a pause finishes only once every run and workspace lease the agent has had is stopped and cleaned up, and the resume takes effect only after that.`,
+              PAUSING_STEP,
             ]
           : ["Paperclip usually finishes a resume within seconds: look again shortly."],
       watchdog: "auto",
@@ -127,6 +132,22 @@ export function advise(facts) {
       ],
       watchdog: "auto",
       autoNote: "The watchdog resumes exactly the agents it paused, a few minutes after the reset, and then restores the issues Paperclip blocked meanwhile.",
+    };
+  }
+  if (assignee?.status === "paused" && assignee.lifecycleState === "pausing") {
+    // Paused by a person (a usage-limit pause is above), and Paperclip hasn't finished it.
+    const since = assignee.pausedAt ? ` since ${assignee.pausedAt}` : "";
+    const resumeWaits = Array.isArray(assignee.lifecycleHolds) && assignee.lifecycleHolds.length === 0;
+    return {
+      what:
+        `${who} has been paused${since}, and Paperclip still hasn't finished the pause (lifecycle state \`pausing\`)` +
+        (resumeWaits ? `. It was resumed since, but a resume takes effect only once the pause has finished.` : "."),
+      steps: [
+        `A pause finishes only once Paperclip can prove every run ${who} has ever had has stopped, and every workspace lease is cleaned up.`,
+        PAUSING_STEP,
+        `Once it finishes, ${resumeWaits ? `${who} resumes by itself (no hold is left), and ` : `resume ${who}: `}the watchdog restores the issues Paperclip blocked meanwhile.`,
+      ],
+      watchdog: "manual",
     };
   }
   if (ASLEEP.has(assignee?.status)) {

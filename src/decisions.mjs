@@ -25,8 +25,8 @@
 // decisionNote() turns that into the note the relay leaves on the PR.
 
 import { approvalWaitingOn, DECISION_STATUS, prLabel, RELAYED_SIGNATURE, signed, ts } from "./util.mjs";
-import { issueActivity, stagesWipe } from "./stages.mjs";
-import { appendNote } from "./quiet-notes.mjs";
+import { issueActivity, prRefs, stagesWipe } from "./stages.mjs";
+import { appendNote, notesText } from "./quiet-notes.mjs";
 import { titleIdentifier } from "./identifiers.mjs";
 
 // Stages a single merge may approve after the first, when each is waiting on you.
@@ -37,6 +37,57 @@ const MAX_RELATED_ISSUES = 40;
 const HAND_OFF_SLACK_MS = 2 * 60_000;
 // The issue statuses a merge may close when its review stages were wiped.
 const CLOSABLE = new Set(["todo", "in_progress", "in_review"]);
+
+// ---------------------------------------------------------------- a blocked issue whose PR has merged
+
+// Paperclip blocks an issue for the board when its agent's runs keep ending with no next
+// step it can see, and a merged PR leaves the agent nothing to do: its runs only end the
+// same way. Typically the PR was merged by the merge queue on a re-queue, so no approval
+// was recorded, and the issue went back to its agent before that. Your approval is then
+// two steps, as the board would take them: back to the approval stage (in review, which
+// starts the issue's review stages again where it has them), then the approval itself.
+// Both `pch approve` and your merge of the PR (the relay) do it.
+
+// The issue's pull requests (prRefs: its work products, its last 20 comments and the
+// relay's notes) as GitHub has them: { merged, open }, each [{ repo, number, url }]. A PR
+// GitHub doesn't show is left out.
+export async function issuePulls({ api, config, github }, issue) {
+  const [products, comments, notes] = await Promise.all([
+    api.request("GET", `/api/issues/${issue.id}/work-products`).catch(() => []),
+    api.request("GET", `/api/issues/${issue.id}/comments?order=desc&limit=20`).catch(() => []),
+    notesText(api, issue.id).catch(() => ""),
+  ]);
+  const refs = prRefs({ workProducts: products, texts: [...(Array.isArray(comments) ? comments : []).map((c) => c?.body), notes] }, config.repos);
+  const merged = [];
+  const open = [];
+  for (const ref of refs) {
+    const p = await github.pull(ref.repo, ref.number).catch(() => null);
+    if (!p) continue;
+    const pr = { repo: ref.repo, number: p.number ?? ref.number, url: p.html_url ?? null };
+    if (p.merged || p.merged_at) merged.push(pr);
+    else if ((p.state ?? "open") === "open") open.push(pr);
+  }
+  return { merged, open };
+}
+
+// Why a blocked issue can't simply go back to its approval stage, or null when it can:
+// a hold (its release comes first), a blocker not done, or no review stages to go back
+// to (in review it would wait on nobody).
+export function blockedForOtherReasons(issue) {
+  if (issue?.executionBlocker) return `it is held for reconciliation (${issue.executionBlocker.cause ?? "a hold"}): release the hold first`;
+  const open = (Array.isArray(issue?.blockedBy) ? issue.blockedBy : []).filter((b) => !["done", "cancelled"].includes(b?.status));
+  if (open.length) return `it is blocked by ${open.map((b) => b.identifier ?? b.id).join(", ")}`;
+  if (!(Array.isArray(issue?.executionPolicy?.stages) && issue.executionPolicy.stages.length)) return "it has no review stages to go back to: move it on yourself";
+  return null;
+}
+
+// Back to the approval stage: in review, with `comment` when given (no comment wakes
+// nobody). The issue as Paperclip has it after.
+export async function backToApproval(api, issueRef, comment = null) {
+  const path = `/api/issues/${encodeURIComponent(issueRef)}`;
+  await api.request("PATCH", path, comment ? { status: "in_review", comment } : { status: "in_review" });
+  return api.request("GET", path).catch(() => null);
+}
 
 // Whether a work product is this PR. Agents create PR work products themselves,
 // in no fixed shape, so accept the PR's URL, metadata.repo ("owner/repo") plus
@@ -491,10 +542,11 @@ export function createDecisions(ctx) {
   async function decide({ pr, identifiers, kind, comment, target = undefined, merged = false, automatic = false }) {
     target ??= automatic ? await resolveOwner(pr, identifiers) : await resolveTarget(pr, identifiers);
     if (!target) return { identifiers, action: "none", code: "not-found", reason: "no Paperclip issue found for the identifiers" };
-    const { issue, waiting, ambiguous, via } = target;
+    let { issue, waiting } = target;
+    const { ambiguous, via } = target;
     if (automatic && !issue) return { identifiers, action: "none", code: "not-owner", reason: target.reason ?? "no issue owns the PR" };
     const identifier = issue.identifier ?? issue.id;
-    const stageType = issue?.executionState?.currentStageType ?? null;
+    let stageType = issue?.executionState?.currentStageType ?? null;
     if (automatic && (ambiguous || !(await ownsPr(issue, pr)))) {
       log.warn("relay: an automatic notice was stopped: the issue doesn't own the PR", { identifier, pr: pr?.number, waiting: Boolean(waiting) });
       return { identifier, action: "none", code: "not-owner", reason: `${identifier} doesn't own ${prLabel(pr)}`, status: issue.status, stageType };
@@ -515,6 +567,37 @@ export function createDecisions(ctx) {
         comment: signed(`${comment}\n\nThis issue's review stages had been wiped, so there was no approval to record: closed as done on the merge.${note}`, RELAYED_SIGNATURE),
       });
       return { identifier, action: "done", reason: "its review stages were wiped" };
+    }
+    let reopened = false;
+    if (!waiting && merged && kind === "approve" && !automatic && issue.status === "blocked") {
+      // Your merge of the PR of an issue Paperclip blocked for the board: back to its
+      // approval stage first, then recorded there as below (issuePulls' note above).
+      const full = await api.request("GET", `/api/issues/${encodeURIComponent(identifier)}`).catch(() => null);
+      if (full?.status === "blocked" && !blockedForOtherReasons(full) && (await ownsPr(full, pr))) {
+        // The merge doesn't finish it: the rest is its agent's, but a move out of this block
+        // can be blocked again at once (the watchdog's restore guard). Noted, left to the board.
+        const keep = await mergeKeepsOpen(full);
+        if (keep) {
+          const why = keep.marker ? "the issue says the merge doesn't complete it" : `it has open child issues (${keep.children.join(", ")})`;
+          const result = await addNote(identifier, `${comment.replace(/^Approved: /, "").split("\n")[0]} The issue is blocked for the board and ${why}: left as it is, not recorded as a decision.`);
+          return { ...result, code: "not-waiting", reason: `blocked, and ${why}`, status: full.status, stageType: null };
+        }
+        if (config.dryRun) return { identifier, action: "approve (dry run)", status: DECISION_STATUS.approve, reason: "back to its approval stage first: it was blocked" };
+        const fresh = await backToApproval(api, identifier);
+        const { userId } = await ctx.identity();
+        reopened = true;
+        log("relay: a merge of a blocked issue's PR: moved it back to its approval stage", { identifier, pr: pr.number, waitsOnYou: Boolean(fresh && approvalWaitingOn(fresh, userId)) });
+        if (fresh && approvalWaitingOn(fresh, userId)) {
+          issue = fresh;
+          waiting = true;
+          stageType = fresh.executionState?.currentStageType ?? null;
+        } else {
+          // Not yours to decide even there: the information goes where it wakes nobody.
+          const stage = fresh?.executionState?.currentStageType;
+          const result = await addNote(identifier, `${comment.replace(/^Approved: /, "").split("\n")[0]} The issue was blocked; it is back in review${stage ? ` at its ${stage} stage` : ""}, which doesn't wait on you: not recorded as a decision.`);
+          return { ...result, code: "not-waiting", reason: "back in review, but the decision is not waiting on you", status: fresh?.status ?? "in_review", stageType: stage ?? null };
+        }
+      }
     }
     if (!waiting) {
       // Not your turn: keep the information, change nothing, and say so: a merge's
@@ -567,6 +650,7 @@ export function createDecisions(ctx) {
     }
     const result = { identifier, action: kind, status: current?.status ?? status };
     if (via) result.via = via;
+    if (reopened) result.reopened = "back to its approval stage first: it was blocked";
     if (stages.length > 1) result.stages = stages;
     if (current && current.status !== status) {
       // Paperclip accepted the decision but the issue didn't land where it was sent.

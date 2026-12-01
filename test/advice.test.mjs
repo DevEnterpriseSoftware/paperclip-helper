@@ -182,11 +182,23 @@ test("advice: an agent the watchdog resumed that Paperclip still shows paused", 
   const limitPause = { label: "Claude", what: "usage limit", resetAt: "Mon 2 Nov, 15:00 (Europe/London)", resumeAt: "Mon 2 Nov, 15:05 (Europe/London)", resumeSentAt: "Mon 2 Nov, 15:07 (Europe/London)" };
   const pausing = advise(base({ assignee: { name: "Carla", status: "paused", lifecycleState: "pausing" }, limitPause }));
   assert.match(pausing.what, /^The watchdog resumed Carla at Mon 2 Nov, 15:07 \(Europe\/London\), after its Claude usage limit reset, but Paperclip still shows Carla paused \(lifecycle state pausing\)\./);
-  assert.match(pausing.steps[0], /hasn't finished pausing Carla.*Resuming again won't help/);
-  assert.match(pausing.steps[1], /^Restart Paperclip/);
+  assert.match(pausing.steps[0], /hasn't finished pausing Carla/);
+  assert.match(pausing.steps[1], /^Resuming again, Paperclip's lifecycle retry or restarting Paperclip won't help until what holds it is dealt with/);
   assert.equal(pausing.watchdog, "auto");
   const resuming = advise(base({ assignee: { name: "Carla", status: "paused", lifecycleState: "resuming" }, limitPause }));
   assert.match(resuming.steps[0], /within seconds/);
+});
+
+test("advice: an agent you paused that Paperclip hasn't finished pausing, resumed since or not", () => {
+  const resumed = advise(base({ assignee: { name: "Carla", status: "paused", lifecycleState: "pausing", lifecycleHolds: [], pausedAt: "2026-11-20T09:15:00.000Z" } }));
+  assert.equal(resumed.what, "Carla has been paused since 2026-11-20T09:15:00.000Z, and Paperclip still hasn't finished the pause (lifecycle state `pausing`). It was resumed since, but a resume takes effect only once the pause has finished.");
+  assert.match(resumed.steps[1], /won't help until what holds it is dealt with: often an old run whose process id now belongs to another process after a restart/);
+  assert.match(resumed.steps[2], /^Once it finishes, Carla resumes by itself \(no hold is left\), and the watchdog restores the issues/);
+  assert.equal(resumed.watchdog, "manual");
+
+  const held = advise(base({ assignee: { name: "Carla", status: "paused", lifecycleState: "pausing", lifecycleHolds: ["manual"] } }));
+  assert.match(held.what, /still hasn't finished the pause \(lifecycle state `pausing`\)\.$/);
+  assert.match(held.steps[2], /^Once it finishes, resume Carla: the watchdog restores/);
 });
 
 test("advice: a run that hit its usage limit, and one that only met a busy model", () => {

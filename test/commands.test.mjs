@@ -109,6 +109,65 @@ test("approve refuses when the decision isn't waiting on you; changes refuses wi
   assert.deepEqual(env.db.patches[0].body, { status: "done", comment: "Approved.\n\n_Sent with Paperclip Helper (`pch`)._" });
 });
 
+// An issue Paperclip blocked for the board whose PR has merged (PR #57, in GITHUB_REPOS).
+async function blockedMerged(t, { pr = { state: "closed", merged: true }, env: extra = {} } = {}) {
+  const gh = await startFakeGitHub();
+  t.after(gh.close);
+  const env = await setup({ env: { GITHUB_TOKEN: gh.token, GITHUB_API: gh.url, GITHUB_REPOS: "org/app", ...extra } });
+  t.after(env.close);
+  const issue = {
+    id: uuid(), identifier: "ACM-57", companyId: ids.company, status: "blocked", assigneeAgentId: uuid(),
+    executionPolicy: { stages: [{ id: "s1", type: "approval", participants: [{ type: "user", userId: ids.user }] }] },
+  };
+  env.db.issues.push(issue);
+  env.db.workProducts[issue.id] = [{ type: "pull_request", url: "https://github.com/org/app/pull/57" }];
+  gh.pulls["org/app"] = [pull(57, pr)];
+  return { env, gh, issue };
+}
+
+test("approve on a blocked issue whose PR has merged: back to its approval stage with a comment, then approved", async (t) => {
+  const { env, issue } = await blockedMerged(t);
+  const lines = await captureOutput(() => cmd.decide(env.ctx, "approve", "ACM-57", ""));
+  assert.deepEqual(env.db.patches.map((p) => p.body), [
+    { status: "in_review", comment: "Board: back to the approval stage after Paperclip blocked it. PR #57 merged, so the board approves it next.\n\n_Sent with Paperclip Helper (`pch`)._" },
+    { status: "done", comment: "Approved.\n\n_Sent with Paperclip Helper (`pch`)._" },
+  ]);
+  assert.equal(issue.status, "done");
+  assert.deepEqual(lines, ["ACM-57: blocked with PR #57 merged; back to its approval stage, then approved (done)."]);
+});
+
+test("approve on a blocked issue refuses, changing nothing: its PR still open, a hold, an open blocker, no merged PR, or no GitHub token", async (t) => {
+  const open = await blockedMerged(t, { pr: { state: "open" } });
+  await assert.rejects(cmd.decide(open.env.ctx, "approve", "ACM-57", ""), /ACM-57 is blocked, and PR #57 is still open\. Nothing changed\./);
+  assert.equal(open.env.db.patches.length, 0);
+
+  const held = await blockedMerged(t);
+  held.issue.executionBlocker = { cause: "legacy_execution_requires_reconciliation" };
+  await assert.rejects(cmd.decide(held.env.ctx, "approve", "ACM-57", ""), /held for reconciliation \(legacy_execution_requires_reconciliation\): release the hold first\. Nothing changed\./);
+
+  const blocker = await blockedMerged(t);
+  blocker.issue.blockedBy = [{ id: uuid(), identifier: "ACM-56", status: "in_progress" }];
+  await assert.rejects(cmd.decide(blocker.env.ctx, "approve", "ACM-57", ""), /it is blocked by ACM-56\. Nothing changed\./);
+
+  const none = await blockedMerged(t);
+  none.env.db.workProducts[none.issue.id] = [];
+  await assert.rejects(cmd.decide(none.env.ctx, "approve", "ACM-57", ""), /no merged PR of its was found in GITHUB_REPOS/);
+
+  const bare = await blockedMerged(t, { env: { GITHUB_TOKEN: "" } });
+  await assert.rejects(cmd.decide(bare.env.ctx, "approve", "ACM-57", ""), /needs GITHUB_TOKEN or GITHUB_TOKEN_FILE to check\. Nothing changed\./);
+  for (const e of [held, blocker, none, bare]) assert.equal(e.env.db.patches.length, 0);
+});
+
+test("approve on a blocked issue whose approval stage isn't yours: back in review, not approved, and says so", async (t) => {
+  const { env, issue } = await blockedMerged(t);
+  issue.executionPolicy.stages[0].participants = [{ type: "agent", agentId: "qa" }];
+  const lines = await captureOutput(() => cmd.decide(env.ctx, "approve", "ACM-57", ""));
+  assert.deepEqual(env.db.patches.map((p) => p.body.status), ["in_review"]);
+  assert.match(lines.join("\n"), /^ACM-57: back in review \(PR #57 merged\), but its decision isn't waiting on you \(current participant: agent qa\)\. Not approved\.$/);
+  assert.equal(process.exitCode, 1);
+  process.exitCode = 0;
+});
+
 test("comment posts the text as a comment, and needs both an issue and text", async (t) => {
   const env = await setup();
   t.after(env.close);

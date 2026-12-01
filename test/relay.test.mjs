@@ -222,6 +222,57 @@ test("when the decision isn't waiting on the owner, a merge only comments", asyn
   assert.equal(db.patches.length, 0);
 });
 
+// Paperclip blocked the PR's own issue for the board (its agent's repairs ran out): no blocker,
+// no hold, its approval stage not started. The PR's title names it.
+function blockedForBoard(db) {
+  const issue = {
+    id: uuid(), identifier: "ACM-1", companyId: ids.company, status: "blocked", title: "Feature", assigneeAgentId: uuid(),
+    executionPolicy: { stages: [{ id: "s1", type: "approval", participants: [{ type: "user", userId: ids.user }] }] },
+  };
+  db.issues.push(issue);
+  return issue;
+}
+
+test("your merge of a blocked issue's PR: back to its approval stage (no comment), then approved there", async (t) => {
+  const { relay, db } = await relayEnv(t);
+  const issue = blockedForBoard(db);
+  const r = await relay.handle("pull_request", { action: "closed", pull_request: pr(), repository: repo, sender: owner });
+  assert.deepEqual(db.patches.map((p) => p.body.status), ["in_review", "done"]);
+  assert.deepEqual(db.patches[0].body, { status: "in_review" }, "nobody woken by the move");
+  assert.match(db.patches[1].body.comment, /^Approved: PR #8 merged into `main` by @owner/);
+  assert.equal(issue.status, "done");
+  assert.deepEqual({ identifier: r.identifier, action: r.action, status: r.status, reopened: r.reopened }, { identifier: "ACM-1", action: "approve", status: "done", reopened: "back to its approval stage first: it was blocked" });
+});
+
+test("a merge of a blocked issue's PR changes nothing there when it is blocked for another reason, or merged by someone else", async (t) => {
+  const blocker = await relayEnv(t);
+  const a = blockedForBoard(blocker.db);
+  a.blockedBy = [{ id: uuid(), identifier: "ACM-9", status: "in_progress" }];
+  await blocker.relay.handle("pull_request", { action: "closed", pull_request: pr(), repository: repo, sender: owner });
+  assert.ok(!blocker.db.patches.some((p) => p.issueId === a.id && p.body.status), "an open blocker: not the merge's to settle");
+
+  const held = await relayEnv(t);
+  const b = blockedForBoard(held.db);
+  b.executionBlocker = { cause: "legacy_execution_requires_reconciliation" };
+  await held.relay.handle("pull_request", { action: "closed", pull_request: pr(), repository: repo, sender: owner });
+  assert.ok(!held.db.patches.some((p) => p.issueId === b.id && p.body.status));
+
+  const keep = await relayEnv(t);
+  const k = blockedForBoard(keep.db);
+  k.description = "Two slices. Merge does not complete this issue.";
+  const kr = await keep.relay.handle("pull_request", { action: "closed", pull_request: pr(), repository: repo, sender: owner });
+  assert.equal(kr.code, "not-waiting");
+  assert.match(kr.reason, /^blocked, and the issue says the merge doesn't complete it$/);
+  assert.equal(k.status, "blocked", "the rest is its agent's, but a move out of the block is left to the board");
+  assert.ok(!keep.db.patches.some((p) => p.issueId === k.id && p.body.status));
+
+  const other = await relayEnv(t);
+  const c = blockedForBoard(other.db);
+  await other.relay.handle("pull_request", { action: "closed", pull_request: pr(), repository: repo, sender: { login: "someone[bot]" } });
+  assert.equal(c.status, "blocked");
+  assert.ok(!other.db.patches.some((p) => p.issueId === c.id && p.body.status), "not an approval: only your merge is");
+});
+
 test("a merge naming a blocked issue approves its blocker when that waits on the owner", async (t) => {
   // The PR named the blocked issue; the work in review was the
   // issue blocking it, which is neither named nor a subtask of the one named.

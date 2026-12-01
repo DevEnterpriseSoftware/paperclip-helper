@@ -8,7 +8,7 @@ import { minutesAgo, setup } from "./helpers.mjs";
 import { ids, uuid } from "./fake-paperclip.mjs";
 import { pull, startFakeGitHub } from "./fake-github.mjs";
 import { createWatchdog } from "../src/watchdog.mjs";
-import { dispositionEscalation, EXHAUSTED } from "../src/ci-runs.mjs";
+import { BACKSTOP_MARK, dispositionEscalation, EXHAUSTED, RESTORE_GUARD_MARK } from "../src/ci-runs.mjs";
 
 async function watchdogEnv(t, extra = {}) {
   const gh = await startFakeGitHub();
@@ -21,6 +21,7 @@ async function watchdogEnv(t, extra = {}) {
   t.after(env.close);
   env.db.simulateWakes = true;
   env.db.dispositionGuard = true;
+  env.db.spentRepairs = true;
   env.db.issues.push({ id: uuid(), identifier: "ACM-1", companyId: ids.company, status: "todo", updatedAt: minutesAgo(60) });
   return { ...env, gh, clock, watchdog: createWatchdog(env.ctx, env.state), later: (min) => (clock.now += min * 60_000) };
 }
@@ -49,11 +50,16 @@ function openedPr(env, { status = "todo", conclusion = null, running = conclusio
 }
 
 // Then Paperclip's two repairs ran, found nothing changed, and it blocked the issue for the board.
+// The repairs' attempts are counted on their runs (a legacy run's episode): the last one's is spent.
 function escalate(env, w, { reason = EXHAUSTED, at = 5 } = {}) {
   const when = minutesAgo(at);
+  const episode = uuid();
   for (const n of [2, 1]) {
     w.issue.updatedAt = when;
-    env.db.issueRuns[w.issue.id].unshift({ runId: uuid(), agentId: w.dana.id, status: "succeeded", createdAt: minutesAgo(at + 10 * n), startedAt: minutesAgo(at + 10 * n), finishedAt: minutesAgo(at + 10 * n - 8) });
+    env.db.issueRuns[w.issue.id].unshift({
+      runId: uuid(), agentId: w.dana.id, status: "succeeded", createdAt: minutesAgo(at + 10 * n), startedAt: minutesAgo(at + 10 * n), finishedAt: minutesAgo(at + 10 * n - 8),
+      contextSnapshot: { wakeReason: "issue_disposition_repair", legacyDispositionEpisode: { id: episode, attempt: 3 - n, maxAttempts: 2 } },
+    });
   }
   env.db.comments.push({ issueId: w.issue.id, identifier: w.issue.identifier, authorAgentId: w.dana.id, createdAt: minutesAgo(at + 2), body: "The recovery resolve failed with `disposition_recovery_retry_stale` (409). Leaving the issue as it is." });
   env.db.comments.push({
@@ -85,24 +91,38 @@ test("the escalation is recognised by its board action, its wake policy and its 
   assert.equal(dispositionEscalation(null), false);
 });
 
-test("an issue the Helper never reported on, blocked when its repair ran out: back to todo once, naming the PR, its CI run and the result", async (t) => {
+test("Paperclip blocks a plain move to todo again at once while the agent's last run is a spent repair (the fake, as 2026.1117.0)", async (t) => {
+  const env = await watchdogEnv(t);
+  const w = openedPr(env, { conclusion: "success" });
+  escalate(env, w);
+  await env.ctx.api.request("PATCH", `/api/issues/${w.issue.id}`, { status: "todo", assigneeAgentId: w.dana.id, comment: "Please continue." });
+  assert.equal(w.issue.status, "blocked", "blocked again before the comment's wake");
+  assert.deepEqual(env.db.reEscalations, [w.issue.id]);
+  assert.equal((env.db.issueRuns[w.issue.id] ?? []).filter((r) => r.status === "queued").length, 1, "the wake is queued behind the block");
+});
+
+test("an issue the Helper never reported on, blocked when its repair ran out: back to in progress once, with the restore guard, naming the PR, its CI run and the result", async (t) => {
   const env = await watchdogEnv(t);
   const w = openedPr(env, { conclusion: "success" });
   escalate(env, w);
   await env.watchdog.tick();
   const [restore, ...more] = statusPatches(env, w.issue);
   assert.equal(more.length, 0);
-  assert.deepEqual({ status: restore.body.status, assigneeAgentId: restore.body.assigneeAgentId }, { status: "todo", assigneeAgentId: w.dana.id });
+  assert.deepEqual({ status: restore.body.status, assigneeAgentId: restore.body.assigneeAgentId }, { status: "in_progress", assigneeAgentId: w.dana.id });
+  assert.ok(restore.body.executionPolicy.monitor.notes.startsWith(RESTORE_GUARD_MARK), "a monitor in the same PATCH");
+  assert.equal(restore.body.executionPolicy.monitor.recoveryPolicy, "wake_owner");
+  assert.equal(env.db.reEscalations, undefined, "not blocked again: the monitor is a wait Paperclip's recovery leaves alone");
   const text = restore.body.comment;
   assert.ok(text.startsWith(`[@Dana](agent://${w.dana.id}) normal execution is restored. Paperclip blocked this issue for the board after 2 disposition repairs (\`${EXHAUSTED}\`)`));
   assert.match(text, /PR #57 \(https:\/\/github\.com\/org\/app\/pull\/57\) is open\. Its latest CI run, ci run 40500000001 \(.*\), finished with \*\*success\*\*\./);
   assert.match(text, /if the PR is ready, hand it on for review/);
   assert.match(text, /Don't call Paperclip's recovery API for this\.\n\n_Paperclip Helper watchdog\._$/);
-  assert.equal(w.issue.status, "todo");
+  assert.equal(w.issue.status, "in_progress");
+  assert.equal(w.issue.executionState.monitor.status, "scheduled");
   assert.equal((env.db.issueRuns[w.issue.id] ?? []).filter((r) => r.status === "queued").length, 1, "the comment's wake: an ordinary run");
   assert.equal(env.watchdog.stats.ciLoopsRestored, 1);
   const line = env.logs.find((l) => l.msg === "watchdog: restored normal execution after Paperclip's disposition repair ran out");
-  assert.deepEqual({ pr: line.pr, ciRun: line.ciRun, conclusion: line.conclusion, to: line.to }, { pr: "org/app#57", ciRun: RUN_ID, conclusion: "success", to: "todo" });
+  assert.deepEqual({ pr: line.pr, ciRun: line.ciRun, conclusion: line.conclusion, to: line.to, monitor: line.monitor }, { pr: "org/app#57", ciRun: RUN_ID, conclusion: "success", to: "in_progress", monitor: "restore guard" });
   assert.ok(!env.logs.some((l) => l.msg === "watchdog: Paperclip's recovery parked the issue and it needs a board decision"), "not reported as a board decision");
 
   // Blocked again for the same escalation (the action still active): not restored twice.
@@ -125,6 +145,8 @@ test("at a board approval stage it goes back to the agent (changes requested); a
   const [r1] = statusPatches(staged, a.issue);
   assert.equal(r1.body.status, "in_progress");
   assert.ok(!("assigneeAgentId" in r1.body), "the stage returns it to the agent");
+  assert.ok(r1.body.executionPolicy.monitor.notes.startsWith(RESTORE_GUARD_MARK));
+  assert.deepEqual(r1.body.executionPolicy.stages, a.issue.executionPolicy.stages, "the stages are kept");
   assert.match(r1.body.comment, /finished with \*\*failure\*\*\. Look at its failed jobs/);
 
   const going = await watchdogEnv(t);
@@ -133,12 +155,17 @@ test("at a board approval stage it goes back to the agent (changes requested); a
   await going.watchdog.tick();
   const [r2] = statusPatches(going, b.issue);
   assert.match(r2.body.comment, /ci run 40500000001 \(.*\), is still running\. Leave the issue in progress, name that run in your comment and end your run/);
+  assert.ok(r2.body.executionPolicy.monitor.notes.startsWith(`${BACKSTOP_MARK} for CI run ${RUN_URL}`), "the run's backstop, not the guard");
+  assert.equal(going.state.nudges.get(`ci-backstop:${b.issue.id}`)?.run, `org/app#${RUN_ID}`, "the backstop pass's from here");
+  assert.equal(going.state.nudges.get(`restore-guard:${b.issue.id}`), undefined);
 
+  // A merged PR on an issue with no review stages: the agent can close it itself, so it is restored and told.
   const merged = await watchdogEnv(t);
   const c = openedPr(merged, { conclusion: "success", pr: { state: "closed", merged: true } });
   escalate(merged, c);
   await merged.watchdog.tick();
   const [r3] = statusPatches(merged, c.issue);
+  assert.equal(r3.body.status, "in_progress");
   assert.match(r3.body.comment, /PR #57 \(.*\) is merged\. If that was this issue's work, finish the issue/);
   assert.doesNotMatch(r3.body.comment, /CI run/);
 
@@ -147,8 +174,63 @@ test("at a board approval stage it goes back to the agent (changes requested); a
   escalate(bare, d);
   await bare.watchdog.tick();
   const [r4] = statusPatches(bare, d.issue);
-  assert.equal(r4.body.status, "todo", "restored without a GitHub token too");
+  assert.equal(r4.body.status, "in_progress", "restored without a GitHub token too");
+  assert.ok(r4.body.executionPolicy.monitor.notes.startsWith(RESTORE_GUARD_MARK));
   assert.match(r4.body.comment, /not a failure of your work\. Carry on from where you were\./);
+});
+
+test("the restore guard comes off once the agent's run for the restore has started, and is forgotten once it is gone", async (t) => {
+  const env = await watchdogEnv(t);
+  const w = openedPr(env, { conclusion: "success" });
+  escalate(env, w);
+  await env.watchdog.tick();
+  assert.ok(env.state.nudges.get(`restore-guard:${w.issue.id}`));
+  env.later(1);
+  await env.watchdog.tick();
+  assert.equal(policyPatches(env, w.issue).length, 1, "left while the run waits to start");
+
+  const [wake] = (env.db.issueRuns[w.issue.id] ?? []).filter((r) => r.status === "queued");
+  const at = new Date(env.clock.now).toISOString();
+  Object.assign(wake, { status: "running", createdAt: at, startedAt: at });
+  env.later(1);
+  await env.watchdog.tick();
+  const clear = policyPatches(env, w.issue).at(-1);
+  assert.ok(clear.body.executionPolicy !== undefined && !clear.body.executionPolicy?.monitor, "the guard cleared");
+  assert.equal(w.issue.executionState.monitor.status, "cleared");
+  assert.equal(env.state.nudges.get(`restore-guard:${w.issue.id}`), undefined);
+  assert.ok(env.logs.some((l) => l.msg === "watchdog: cleared its restore guard" && l.reason === "the agent's run for the restore has started"));
+  assert.equal((env.db.dispositionRepairs ?? []).length, 0, "a run going: no disposition repair");
+
+  // The agent replaced it with a monitor of its own: forgotten, left alone.
+  const own = await watchdogEnv(t);
+  const o = openedPr(own, { conclusion: "success" });
+  escalate(own, o);
+  await own.watchdog.tick();
+  o.issue.executionState.monitor = { ...o.issue.executionState.monitor, notes: "Polling the deploy." };
+  own.later(1);
+  await own.watchdog.tick();
+  assert.equal(own.state.nudges.get(`restore-guard:${o.issue.id}`), undefined);
+  assert.equal(policyPatches(own, o.issue).length, 1, "not cleared: the agent's");
+});
+
+test("an escalated issue whose PR has merged: back to its approval stage without waking the agent, and the board is told to decide", async (t) => {
+  const env = await watchdogEnv(t);
+  const w = openedPr(env, { conclusion: "success", pr: { state: "closed", merged: true } });
+  w.issue.executionPolicy = { stages: [{ id: "s1", type: "approval", participants: [{ type: "user", userId: ids.user }] }] };
+  escalate(env, w);
+  await env.watchdog.tick();
+  assert.deepEqual(statusPatches(env, w.issue).map((p) => p.body), [{ status: "in_review" }]);
+  assert.equal(w.issue.status, "in_review");
+  assert.equal(w.issue.executionState.currentParticipant.userId, ids.user, "Paperclip's approval stage, waiting on the board");
+  assert.equal((env.db.issueRuns[w.issue.id] ?? []).filter((r) => r.status === "queued").length, 0);
+  const note = env.logs.find((l) => l.msg === "watchdog: a note for the board" && /has already merged/.test(l.text));
+  assert.match(note.text, /^ACM-310: Paperclip blocked it for you after 2 disposition repairs .*PR #57 \(https:\/\/github\.com\/org\/app\/pull\/57\) has already merged, so Dana had nothing left to do\. .*It waits on your approval: approve it if the merge finished it \(`pch approve ACM-310`\)/s);
+  assert.equal(env.watchdog.stats.ciLoopsRestored, 1);
+
+  // Once per escalation.
+  env.later(4);
+  await env.watchdog.tick();
+  assert.equal(statusPatches(env, w.issue).length, 1);
 });
 
 test("found through the run the agent named when the issue links no PR, and the latest run on the PR's head when the named one is older", async (t) => {

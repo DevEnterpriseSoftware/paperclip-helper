@@ -33,6 +33,7 @@ import { answerFor, findCard } from "./answer.mjs";
 export { why } from "./why.mjs";
 import { excerpt } from "./advice.mjs";
 import { findReady } from "./ready.mjs";
+import { backToApproval, blockedForOtherReasons, issuePulls } from "./decisions.mjs";
 import { COUNTERS, clearProblems as clearMetricsProblems, minutesSaved, readMetrics } from "./metrics.mjs";
 import { colours } from "./colour.mjs";
 
@@ -808,6 +809,7 @@ export async function decide(ctx, kind, identifier, text) {
   const comment = text || "Approved.";
   const issue = await ctx.api.request("GET", `/api/issues/${encodeURIComponent(identifier)}`);
   const { userId } = await ctx.identity();
+  if (kind === "approve" && issue.status === "blocked" && !approvalWaitingOn(issue, userId)) return approveBlocked(ctx, identifier, issue, comment, userId);
   if (!approvalWaitingOn(issue, userId)) {
     const p = issue.executionState?.currentParticipant;
     throw new Error(
@@ -820,6 +822,41 @@ export async function decide(ctx, kind, identifier, text) {
     comment: signed(comment, COMMAND_SIGNATURE),
   });
   out(`${identifier}: ${kind === "approve" ? "approved (done)" : "changes requested (back to the engineer)"}.`);
+}
+
+// approve on an issue Paperclip blocked for the board whose PR has merged (decisions.mjs,
+// issuePulls): back to its approval stage with a comment that says why, then approved
+// there when it waits on you. Refused, with nothing changed, when the issue is blocked for
+// another reason (a hold, an open blocker), when its PR hasn't merged or another is open,
+// or when GitHub can't be asked.
+async function approveBlocked(ctx, identifier, issue, comment, userId) {
+  const { api, config } = ctx;
+  const other = blockedForOtherReasons(issue);
+  if (other) throw new Error(`${identifier} is blocked, and ${other}. Nothing changed.`);
+  if (!config.githubToken && !config.githubTokenFile) {
+    throw new Error(`${identifier} is blocked. pch approve moves a blocked issue back to its approval stage only once its PR has merged, and needs GITHUB_TOKEN or GITHUB_TOKEN_FILE to check. Nothing changed.`);
+  }
+  const github = createGitHub({ config, log: ctx.log });
+  const { merged, open } = await issuePulls({ api, config, github }, issue);
+  const label = (prs) => prs.map((p) => `PR #${p.number}`).join(", ");
+  if (open.length) throw new Error(`${identifier} is blocked, and ${label(open)} ${open.length === 1 ? "is" : "are"} still open. Nothing changed.`);
+  if (!merged.length) throw new Error(`${identifier} is blocked, and no merged PR of its was found in GITHUB_REPOS. Nothing changed.`);
+  const fresh = await backToApproval(
+    api,
+    identifier,
+    signed(`Board: back to the approval stage after Paperclip blocked it. ${label(merged)} merged, so the board approves it next.`, COMMAND_SIGNATURE),
+  );
+  if (!fresh || !approvalWaitingOn(fresh, userId)) {
+    const p = fresh?.executionState?.currentParticipant;
+    out(
+      `${identifier}: back in review (${label(merged)} merged), but its decision isn't waiting on you ` +
+        `(current participant: ${p ? `${p.type} ${p.agentId ?? p.userId}` : "none"}). Not approved.`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+  await api.request("PATCH", `/api/issues/${encodeURIComponent(identifier)}`, { status: DECISION_STATUS.approve, comment: signed(comment, COMMAND_SIGNATURE) });
+  out(`${identifier}: blocked with ${label(merged)} merged; back to its approval stage, then approved (done).`);
 }
 
 export async function answer(ctx, identifier, cardRef, text) {
@@ -1144,6 +1181,7 @@ export async function status(ctx, { clearProblems: clear = false } = {}) {
         counted(w.readyNotes, "PR ready to queue reported", "PRs ready to queue reported"),
         counted(w.worktreeLinkNotes, "checkout with relative worktree links reported", "checkouts with relative worktree links reported"),
         counted(w.selfWakes, "agent waking itself reported", "agents waking themselves reported"),
+        counted(w.stuckPauses, "unfinished pause reported", "unfinished pauses reported"),
       ].filter(Boolean);
       out(`  Since start: ${done.length ? done.join(", ") : "nothing needed doing"}.`);
       if (w.stuck) out(`  ${yellow(`${plural(w.stuck, "issue")} stuck behind a deferred wake: see the log.`)}`);
