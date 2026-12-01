@@ -20,13 +20,15 @@
 // exhausted"). A comment naming a run isn't a live path; a scheduled monitor is. So
 // while the run an agent waits on is still going, the watchdog gives its issue a
 // Paperclip monitor of its own: one check, hours out (the run's worst case), whose
-// notes name the run. The watchdog still reports the run when it finishes; the monitor
-// fires only if that report never comes. It is cleared once the agent's run for the
+// notes name the run (an issue the agent left in todo, where Paperclip keeps no monitor,
+// is moved to in progress for it: raiseFromTodo). The watchdog still reports the run
+// when it finishes; the monitor fires only if that report never comes. It is cleared once the agent's run for the
 // report has started, not with the report: cleared with it, the issue would have no live
 // path while the report's wake waits to start, Paperclip's guard would take the agent's
 // previous run as one that ended without a disposition again, and the report's wake would
 // start as that run's disposition repair, one attempt from the board (settleReports). A
-// report's wake that ended in that recovery anyway is restored once (checkReportLoops).
+// report's wake that ended in that recovery anyway is restored once (checkReportLoops), and
+// so is any issue Paperclip blocked when its repairs ran out (restoreEscalation).
 //
 // A hold keeps it, and is kept while the run goes. Paperclip can hold the issue for
 // reconciliation while the backstop stands (a disposition repair the monitor made
@@ -44,6 +46,8 @@
 import { listIssues } from "./paperclip.mjs";
 import { ACTIVE_RUN, activeOn, agentMention, asleep, mapLimit, onIssue, pausedRefusal, ts, WATCHDOG_SIGNATURE } from "./util.mjs";
 import { pendingCards } from "./questions.mjs";
+import { prRefs } from "./stages.mjs";
+import { notesText } from "./quiet-notes.mjs";
 
 // Runs are referred to by id (11 digits today) or by URL. A bare number needs at
 // least 9 digits and a word that says it's a run, so a PR or issue number never
@@ -320,6 +324,21 @@ const RUNNER_NOTE_EVERY_MS = 24 * 60 * 60_000;
 // keeps replacing the watchdog's monitor (or Paperclip that keeps refusing it) is
 // left alone after that.
 const BACKSTOPS_PER_RUN = 3;
+// The wake reason of a run Paperclip's disposition guard started (release.mjs's REPAIR_WAKE;
+// not imported, since release.mjs imports this file).
+const REPAIR_WAKE = "issue_disposition_repair";
+
+// Paperclip's escalation of a disposition repair that ran out of attempts: the issue's
+// recovery action (deliberate_wait_without_target) made the board's, with wake policy
+// board_escalation and reason unchanged_source_state_exhausted (escalateDispositionRepair,
+// services/recovery/service.ts). An escalation for another reason (the owner can't be
+// invoked, or is over budget) isn't one a status change fixes.
+export const EXHAUSTED = "unchanged_source_state_exhausted";
+export function dispositionEscalation(action) {
+  if (!action || action.ownerType !== "board" || action.kind !== "deliberate_wait_without_target") return false;
+  if (action.wakePolicy?.type !== "board_escalation") return false;
+  return (action.wakePolicy?.reason ?? action.evidence?.terminalReason ?? action.resolutionNote ?? null) === EXHAUSTED;
+}
 
 // Check 11. From the watchdog: its records (keys from `record`), the GitHub client,
 // `agentFor` (an agent by id, cached for the tick), `nudge` (its once-per-key
@@ -957,6 +976,9 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
     const settle = () => backstopSeen.set(issue.id, { companyId, updatedAt: issue.updatedAt, assignee: issue.assigneeAgentId });
     const key = record.ciBackstop(issue);
     let mine = records.get(key);
+    // An issue its agent left in todo while it waits on CI (raiseFromTodo): moved to in
+    // progress with the backstop, since Paperclip keeps no monitor in todo.
+    let raise = false;
     // Only an issue in progress needs one (the guard looks at todo and in progress,
     // and Paperclip takes a monitor only in progress or in review). Paperclip clears a
     // monitor itself when the issue moves to todo, blocked, done or cancelled; one left
@@ -973,12 +995,14 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
         if (full.executionBlocker && ["blocked", "todo"].includes(full.status) && full.assigneeAgentId === mine.agentId && !full.assigneeUserId) return settle();
       }
       if (mine && !(await tidyBackstop(issue, key, issue.status !== "in_progress" ? `the issue is ${issue.status}` : "the issue changed hands", full))) return;
-      if (issue.status !== "in_progress") return settle();
+      if (issue.status === "todo") raise = true;
+      else if (issue.status !== "in_progress") return settle();
       mine = undefined; // gone with the previous owner's backstop; the new owner may wait on CI too
     }
     const assignee = issue.assigneeAgentId;
     const comments = await api.request("GET", `/api/issues/${issue.id}/comments?order=desc&limit=10`).catch(() => null);
     if (!Array.isArray(comments)) return;
+    if (raise) return raiseFromTodo(issue, comments, agents, settle);
     const full = await api.request("GET", `/api/issues/${issue.id}`).catch(() => null);
     if (!full) return;
     if (full.status !== "in_progress" || full.assigneeAgentId !== assignee || full.assigneeUserId) return settle();
@@ -1059,6 +1083,118 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
     }
     stats.ciBackstops = (stats.ciBackstops ?? 0) + 1;
     log("watchdog: scheduled a CI backstop monitor", { ...extra, nextCheckAt: next.nextCheckAt, maxAttempts: next.maxAttempts ?? null });
+  }
+
+  // An agent that opened a PR, named its CI run and ended its run with the issue still in
+  // todo has no live path either, and Paperclip keeps no monitor in todo: its disposition
+  // guard runs the agent as a repair twice, each finding CI still going, and then blocks the
+  // issue for the board ("unchanged_source_state_exhausted"), though nothing failed. So the
+  // backstop pass moves such an issue to in progress and schedules the backstop, in one PATCH
+  // (Paperclip checks a monitor against the status it is moving to; a status change without a
+  // comment wakes nobody). When:
+  //  - the agent's latest comment names a run in GITHUB_REPOS that is still queued or running,
+  //    and that run's pull request is open;
+  //  - the issue is the agent's, in todo, not held, and the agent isn't asleep;
+  //  - nothing runs on it but, at most, the agent's own disposition repair (its wake reason
+  //    says so): the monitor is the live path that repair asks for, and the next one never
+  //    comes. An ordinary run going is left to end first (not settled: looked at every tick).
+  // A repair already queued is suppressed by the monitor before it starts, and the hold
+  // Paperclip may put behind it is 22's, kept until the run finishes and released with its
+  // report. Counted, and bounded, as the backstop is.
+  async function raiseFromTodo(issue, comments, agents, settle) {
+    const assignee = issue.assigneeAgentId;
+    const latest = comments.find((c) => c?.authorAgentId === assignee);
+    const refs = runRefs(latest?.body);
+    if (!refs.length) return settle();
+    const read = () => api.request("GET", `/api/issues/${issue.id}`).catch(() => null);
+    const fits = (f) => f && f.status === "todo" && f.assigneeAgentId === assignee && !f.assigneeUserId && !f.executionBlocker;
+    const full = await read();
+    if (!full) return;
+    if (!fits(full)) return settle();
+    const runs = await api.request("GET", `/api/issues/${issue.id}/runs`).catch(() => null);
+    if (!Array.isArray(runs)) return;
+    const going = runs.filter((r) => onIssue(issue.id)(r) && r.status === "running");
+    const repairOnly = await allRepairs(going, assignee);
+    if (repairOnly === null) return; // a run that isn't a repair is going, or unreadable: next tick
+    const agent = await agentFor(assignee, agents).catch(() => null);
+    if (!agent || asleep(agent)) return settle();
+    let found = null;
+    for (const ref of refs) {
+      const r = await lookupRun(ref, { fresh: true });
+      if (r.state === "missing") continue;
+      if (r.state === "unknown") return; // GitHub didn't answer: next tick
+      found = r;
+      break;
+    }
+    if (!found || found.state !== "running") return settle();
+    const { run } = found;
+    const prNumber = run.pull_requests?.[0]?.number;
+    const pr = prNumber ? await github.pull(found.repo, prNumber).catch(() => undefined) : null;
+    if (pr === undefined) return; // GitHub didn't answer: next tick
+    if (!pr || pr.state !== "open") return settle();
+    const key = record.ciBackstop(issue);
+    const runKey = `${found.repo}#${run.id}`;
+    // Counted apart from the backstop's record, which a move back to todo tidies away:
+    // an agent that keeps putting the issue back in todo is left alone after three.
+    const raiseKey = record.ciRaise(issue, runKey);
+    const raised = records.get(raiseKey);
+    const count = raised?.count ?? 0;
+    const extra = {
+      issue: issue.identifier ?? issue.id, agent: agent.name, repo: found.repo, run: run.id, pr: pr.number,
+      ...(going.length ? { underRepair: going.map((r) => r.runId ?? r.id) } : {}),
+    };
+    if (count >= BACKSTOPS_PER_RUN) {
+      if (count === BACKSTOPS_PER_RUN) {
+        records.set(raiseKey, { ...raised, count: count + 1, at: now() });
+        state.touch();
+        log.warn("watchdog: an issue keeps going back to todo while its CI run goes, or Paperclip keeps refusing the move; it is left to Paperclip", extra);
+      }
+      return settle();
+    }
+    if (config.dryRun) {
+      const seenKey = `${raiseKey}:dry`;
+      if (!dryRunSeen.has(seenKey)) {
+        dryRunSeen.add(seenKey);
+        log("watchdog: would move an issue left in todo to in progress, with a CI backstop monitor (dry run)", extra);
+      }
+      return settle();
+    }
+    // The policy is replaced whole: read it again now, so nothing changed meanwhile is overwritten.
+    const fresh = await read();
+    if (!fits(fresh)) return;
+    const next = backstopMonitor({ run, now: now(), backstopMs, attemptCount: monitorAttempts(fresh) });
+    records.set(raiseKey, { count: count + 1, at: now() });
+    records.set(key, { count: 1, at: now(), run: runKey, agentId: assignee, replaced: false, monitor: next, raised: true });
+    state.touch();
+    try {
+      await api.request("PATCH", `/api/issues/${issue.id}`, { status: "in_progress", executionPolicy: { ...(fresh.executionPolicy ?? {}), monitor: next } });
+    } catch (err) {
+      records.delete(key);
+      if (pausedRefusal(err)) {
+        if (count) records.set(raiseKey, { count, at: now() }); // a paused task: not a try used up
+        else records.delete(raiseKey);
+        state.touch();
+        log.debug("watchdog: the issue is paused; CI backstop postponed", extra);
+        return;
+      }
+      state.touch();
+      log.warn("watchdog: Paperclip refused to move an issue left in todo to in progress with a CI backstop", { ...extra, error: err.message });
+      return;
+    }
+    stats.ciBackstops = (stats.ciBackstops ?? 0) + 1;
+    stats.ciBackstopsRaised = (stats.ciBackstopsRaised ?? 0) + 1;
+    log("watchdog: moved an issue left in todo to in progress, with a CI backstop monitor", { ...extra, nextCheckAt: next.nextCheckAt, maxAttempts: next.maxAttempts ?? null });
+  }
+
+  // Are the runs going all the assignee's disposition repairs? [] is. null when one isn't,
+  // or its wake reason can't be read (the issue's run list doesn't carry it; the run does).
+  async function allRepairs(going, assignee) {
+    for (const r of going) {
+      if (r.agentId !== assignee) return null;
+      const detail = await api.request("GET", `/api/heartbeat-runs/${r.runId ?? r.id}`).catch(() => null);
+      if ((detail?.contextSnapshot?.wakeReason ?? detail?.wakeReason ?? null) !== REPAIR_WAKE) return null;
+    }
+    return going;
   }
 
   // ---------------------------------------------------------------- a monitor left with a report
@@ -1219,6 +1355,12 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
     if (!owner) return; // someone else has it now: not the loop's
     if (full.executionBlocker) return; // a hold: 7, 18 and 22 release those
     if ((full.blockedBy ?? []).some((b) => b?.status && !["done", "cancelled"].includes(b.status))) return; // a real blocker
+    // Blocked by Paperclip's own escalation: the blocked-issues pass (6) restores that on any issue
+    // (restoreEscalation), with the PR's CI state; here it would be restored twice.
+    if (full.status === "blocked") {
+      const parked = await api.request("GET", `/api/issues/${rep.issueId}/recovery-actions`).catch(() => null);
+      if (!parked || dispositionEscalation(parked.active)) return;
+    }
     const runs = await api.request("GET", `/api/issues/${rep.issueId}/runs`).catch(() => null);
     if (!Array.isArray(runs) || runs.some(activeOn(rep.issueId))) return; // something is still at it
     const extra = { issue: who, run: rep.run, repo: rep.repo ?? null, code, status: full.status };
@@ -1299,6 +1441,204 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
     );
   }
 
+  // ---------------------------------------------------------------- an exhausted disposition repair, on any issue
+
+  // Paperclip's escalation of a disposition repair that ran out of attempts (an agent whose
+  // runs ended twice with no live path, typically one that waits on CI with the issue in
+  // todo, where no monitor is kept): the issue blocked for the board, assignee kept, a board
+  // recovery action (dispositionEscalation) and the "Agent needs attention" notice. Nothing
+  // failed, but nothing moves until the board does. The watchdog's pass over blocked issues
+  // (2 and 6) finds it (no blocker linked, quiet a stall window, under an active recovery
+  // action) on any issue,
+  // whether or not the Helper reported a CI run there, and asks this to restore it as the
+  // board would: one PATCH, back to in progress at a board approval stage (changes requested,
+  // which returns it to the agent), otherwise to todo with the agent as assignee, with a
+  // comment naming the issue's PR, its latest CI run and that run's result, and what to do
+  // next. That wakes the agent for an ordinary run. Once per escalation (its recovery
+  // action). An issue the watchdog restored in the last day (this, or checkReportLoop) that is
+  // escalated again is the board's: told once and left. So is one that is held, has an open
+  // blocker or a pending card, whose agent is asleep, or whose action names another owner.
+  // True when the escalation was this one's to handle (done, or left on purpose); false
+  // when it isn't (the caller reports it as a board decision).
+  const RESTORED_RECENTLY_MS = 24 * 60 * 60_000;
+
+  async function restoreEscalation(issue, action, agents, companyId) {
+    if (!dispositionEscalation(action)) return false;
+    const key = record.escalationRestore(issue.id, action.id);
+    if (records.has(key) || dryRunSeen.has(key)) return true; // once per escalation
+    const full = await api.request("GET", `/api/issues/${issue.id}`).catch(() => null);
+    if (!full) return true; // next scan
+    const who = full.identifier ?? issue.identifier ?? issue.id;
+    if (full.status !== "blocked" || full.executionBlocker) return true; // moved on, or held (7, 22)
+    if (!full.assigneeAgentId || full.assigneeUserId) return false;
+    if (action.returnOwnerAgentId && action.returnOwnerAgentId !== full.assigneeAgentId) return false; // someone else's now
+    if ((full.blockedBy ?? []).some((b) => b?.status && !["done", "cancelled"].includes(b.status))) return false; // a real blocker
+    const agent = await agentFor(full.assigneeAgentId, agents).catch(() => null);
+    if (!agent || asleep(agent)) return true; // 6 and 15 see to a paused agent's issues
+    const cards = await pendingCards(api, issue.id).catch(() => null);
+    if (!cards) return true;
+    if (cards.length) return false; // a question waits on someone: Paperclip's own retry refuses then too
+    const extra = { issue: who, agent: agent.name, action: action.id };
+    const earlier = restoredSince(issue.id, now() - RESTORED_RECENTLY_MS);
+    if (earlier) {
+      if (config.dryRun) {
+        dryRunSeen.add(key);
+        log("watchdog: would leave an escalated disposition repair to the board: the issue was restored once already (dry run)", extra);
+        return true;
+      }
+      records.set(key, { count: 1, at: now(), companyId, left: true });
+      state.touch();
+      log.warn("watchdog: Paperclip escalated an issue's disposition repair again after the watchdog restored it; left to the board", extra);
+      await noteToBoard(
+        companyId,
+        `${who}: Paperclip blocked it for you again after its disposition repair ran out (\`${EXHAUSTED}\`), less than a day after the watchdog restored normal execution once. ` +
+          `The agent's runs keep ending without a next step Paperclip can see. Left to you: look at what the agent last said, then move the issue on, or to todo with a comment, which starts an ordinary run.`,
+        { issue: who, code: EXHAUSTED },
+      );
+      return true;
+    }
+    const stage = full.executionState?.status === "pending" ? full.executionState : null;
+    const userStage = stage?.currentParticipant?.type === "user";
+    const ci = await issueCi(issue.id, full.assigneeAgentId).catch((err) => {
+      log.debug("watchdog: couldn't read the PR and CI state for a restore", { issue: who, error: err.message });
+      return null;
+    });
+    const comment = escalationMessage({ agent, action, ci });
+    const body = userStage ? { status: "in_progress", comment } : { status: "todo", assigneeAgentId: full.assigneeAgentId, comment };
+    const ciExtra = { pr: ci?.pr ? `${ci.pr.repo}#${ci.pr.number}` : null, ciRun: ci?.run?.run?.id ?? null, conclusion: ci?.run ? runResult(ci.run) : null };
+    if (config.dryRun) {
+      dryRunSeen.add(key);
+      log("watchdog: would restore normal execution after Paperclip's disposition repair ran out (dry run)", { ...extra, ...ciExtra, to: body.status });
+      return true;
+    }
+    records.set(key, { count: 1, at: now(), companyId });
+    state.touch();
+    try {
+      await api.request("PATCH", `/api/issues/${issue.id}`, body);
+    } catch (err) {
+      if (pausedRefusal(err)) {
+        records.delete(key); // a paused task: try again later
+        state.touch();
+        log.debug("watchdog: the issue is paused; restoring normal execution postponed", extra);
+        return true;
+      }
+      records.set(key, { count: 1, at: now(), companyId, left: true });
+      state.touch();
+      log.warn("watchdog: Paperclip refused to restore normal execution after its disposition repair ran out", { ...extra, error: err.message });
+      await noteToBoard(
+        companyId,
+        `${who}: Paperclip blocked it for you after its disposition repair ran out (\`${EXHAUSTED}\`), and refused the watchdog's restore (${err.message}). ` +
+          `Left to you: move the issue to ${userStage ? "in progress (changes requested)" : "todo, assigned to the agent,"} with a comment, which starts an ordinary run.`,
+        { issue: who, code: EXHAUSTED },
+      );
+      return true;
+    }
+    stats.ciLoopsRestored = (stats.ciLoopsRestored ?? 0) + 1;
+    log("watchdog: restored normal execution after Paperclip's disposition repair ran out", { ...extra, ...ciExtra, to: body.status });
+    return true;
+  }
+
+  // The newest restore of the issue's normal execution since `since` (this file's two), or null.
+  function restoredSince(issueId, since) {
+    let best = null;
+    for (const [k, rec] of records.entries()) {
+      if (!k.startsWith(`escalation-restore:${issueId}:`) && !k.startsWith(`ci-restore:${issueId}:`)) continue;
+      if (rec?.left || !((rec?.at ?? 0) >= since)) continue;
+      if (!best || rec.at > best.at) best = rec;
+    }
+    return best;
+  }
+
+  // The issue's pull request and the CI run that says where it stands, for the restore's
+  // comment: { pr, run } (either may be null), or null without a GitHub token.
+  //   pr: { repo, number, state ("open" | "merged" | "closed"), url, sha }: the first open one
+  //       among the PRs the issue points at (its work products, its recent comments, the
+  //       relay's notes), else the first found; with none, the PR of the run the agent named.
+  //   run: { state, repo, run } as lookupRun gives it: the run the agent last named, when it
+  //       is on that PR's head commit (or there is no PR); else, of the runs on the head
+  //       commit, one still going, else one failed, else the newest.
+  async function issueCi(issueId, agentId) {
+    if (!github) return null;
+    const [products, comments, notes] = await Promise.all([
+      api.request("GET", `/api/issues/${issueId}/work-products`).catch(() => []),
+      api.request("GET", `/api/issues/${issueId}/comments?order=desc&limit=20`).catch(() => []),
+      notesText(api, issueId).catch(() => ""),
+    ]);
+    const list = Array.isArray(comments) ? comments : [];
+    let named = null;
+    for (const ref of runRefs(waitingOn(list, agentId, null).text)) {
+      const r = await lookupRun(ref, { fresh: true });
+      if (r.state !== "running" && r.state !== "finished") continue;
+      named = r;
+      break;
+    }
+    const refs = prRefs({ workProducts: products, texts: [...list.map((c) => c?.body), notes] }, config.repos);
+    const namedPr = named?.run.pull_requests?.[0]?.number;
+    if (!refs.length && namedPr) refs.push({ repo: named.repo, number: Number(namedPr) });
+    let pr = null;
+    for (const ref of refs) {
+      const p = await github.pull(ref.repo, ref.number).catch(() => null);
+      if (!p) continue;
+      const found = { repo: ref.repo, number: p.number ?? ref.number, state: p.merged || p.merged_at ? "merged" : (p.state ?? "open"), url: p.html_url ?? null, sha: p.head?.sha ?? null };
+      if (found.state === "open") {
+        pr = found;
+        break;
+      }
+      pr ??= found;
+    }
+    let run = named && (!pr || (named.repo === pr.repo && (!pr.sha || named.run.head_sha === pr.sha))) ? named : null;
+    if (!run && pr?.state === "open" && pr.sha) {
+      const q = new URLSearchParams({ head_sha: pr.sha, per_page: "30" });
+      const data = await github.request("GET", `/repos/${pr.repo}/actions/runs?${q}`).catch(() => null);
+      const rows = (Array.isArray(data?.workflow_runs) ? data.workflow_runs : []).slice().sort((a, b) => Number(b.id) - Number(a.id));
+      const pick = rows.find((r) => r.status !== "completed") ?? rows.find((r) => FAILED.has(r.conclusion)) ?? rows[0];
+      if (pick) run = { state: pick.status === "completed" ? "finished" : "running", repo: pr.repo, run: pick };
+    }
+    return { pr, run };
+  }
+
+  const runResult = (found) => (found.state === "running" ? "running" : (found.run.conclusion ?? "finished"));
+
+  function escalationMessage({ agent, action, ci }) {
+    const tried = Number(action.evidence?.sourceAttemptCount ?? action.attemptCount) || null;
+    const lines = [
+      `${agentMention(agent)} normal execution is restored. Paperclip blocked this issue for the board after ${tried ? `${tried} disposition repair${tried === 1 ? "" : "s"}` : "its disposition repairs"} ` +
+        `(\`${EXHAUSTED}\`): your runs ended with the issue in todo or in progress and no next step Paperclip can see (a hand-off, done, or a wait such as a monitor). ` +
+        "That was Paperclip's recovery, not a failure of your work.",
+    ];
+    const { pr, run } = ci ?? {};
+    const prName = pr ? `PR #${pr.number}${pr.url ? ` (${pr.url})` : ""}` : null;
+    let next;
+    if (pr && pr.state !== "open") {
+      lines.push(`${prName} is ${pr.state}.`);
+      next = pr.state === "merged" ? "If that was this issue's work, finish the issue (hand it on, or done); otherwise continue it." : "Continue the issue from there.";
+    } else if (run) {
+      const r = run.run;
+      const label = `${r.name ?? r.display_title ?? "CI"} run ${r.id}`;
+      const result = runResult(run);
+      lines.push(
+        `${prName ? `${prName} is open. Its latest CI run, ` : "The CI run you named, "}${label}${r.html_url ? ` (${r.html_url})` : ""}, ` +
+          (result === "running" ? "is still running." : `finished with **${result}**.`),
+      );
+      next =
+        result === "running"
+          ? "Leave the issue in progress, name that run in your comment and end your run: the Helper wakes you when it finishes."
+          : result === "success"
+            ? `Carry on from there: ${prName ? "if the PR is ready, hand it on for review; otherwise " : ""}take your next step.`
+            : FAILED.has(result)
+              ? "Look at its failed jobs and continue: fix what your change broke, or say why it isn't yours."
+              : "It gave no verdict on the change. If you still need one, start it again and say which run you wait on; otherwise continue.";
+    } else if (pr) {
+      lines.push(`${prName} is open, with no CI run on its latest commit.`);
+      next = "Carry on from there.";
+    } else next = "Carry on from where you were.";
+    lines.push(
+      `${next} End your run with the issue moved on (handed on, done, or blocked on something named), or, while you wait on CI, in progress with the run named. ` +
+        "Don't call Paperclip's recovery API for this.",
+    );
+    return `${lines.join(" ")}\n\n${WATCHDOG_SIGNATURE}`;
+  }
+
   // Clears the watchdog's backstop from an issue it no longer fits, without a comment
   // (a comment would wake the assignee). True once nothing of it is left. `read`: the
   // issue as just read, if it was.
@@ -1331,5 +1671,5 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
   const sameMonitor = (a, b) =>
     (a?.status ?? null) === (b?.status ?? null) && (a?.nextCheckAt ?? null) === (b?.nextCheckAt ?? null) && (a?.notes ?? null) === (b?.notes ?? null);
 
-  return { check: checkCiRuns, heldWait, reportHeld };
+  return { check: checkCiRuns, heldWait, reportHeld, restoreEscalation };
 }

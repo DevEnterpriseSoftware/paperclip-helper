@@ -1000,6 +1000,15 @@ export async function paperclipBuild(ctx) {
 
 // A count worth showing, in words: "3 nudges", or nothing for zero.
 const counted = (n, one, many) => (n ? plural(n, one, many) : null);
+// What the status line adds to the CI backstops scheduled: those brought forward, and those
+// that took an issue left in todo to in progress.
+function backstopNotes(w) {
+  const notes = [
+    w.ciBackstopsPulled ? `${w.ciBackstopsPulled} brought forward for a finished run left unreported` : null,
+    w.ciBackstopsRaised ? `${w.ciBackstopsRaised} on an issue left in todo, moved to in progress` : null,
+  ].filter(Boolean);
+  return notes.length ? ` (${notes.join("; ")})` : "";
+}
 const since = (iso) => (iso ? `${iso.slice(0, 16).replace("T", " ")} UTC` : "?");
 
 // "190.7 s", "850 ms".
@@ -1121,9 +1130,9 @@ export async function status(ctx, { clearProblems: clear = false } = {}) {
         counted(w.questions, "undelivered question card routed", "undelivered question cards routed"),
         counted(w.ciReports, "finished CI run reported", "finished CI runs reported"),
         counted(w.ciReruns, "flaky CI run re-run", "flaky CI runs re-run"),
-        counted(w.ciLoopsRestored, "CI report's wake taken out of Paperclip's recovery", "CI reports' wakes taken out of Paperclip's recovery"),
+        counted(w.ciLoopsRestored, "issue taken out of Paperclip's disposition repair", "issues taken out of Paperclip's disposition repair"),
         w.ciBackstops || w.ciBackstopsPulled
-          ? `${counted(w.ciBackstops, "CI backstop monitor scheduled", "CI backstop monitors scheduled") ?? "no CI backstop monitors scheduled"}${w.ciBackstopsPulled ? ` (${w.ciBackstopsPulled} brought forward for a finished run left unreported)` : ""}`
+          ? `${counted(w.ciBackstops, "CI backstop monitor scheduled", "CI backstop monitors scheduled") ?? "no CI backstop monitors scheduled"}${backstopNotes(w)}`
           : null,
         counted(w.returned, "issue returned to its agent", "issues returned to their agent"),
         counted(w.resumed, "issue restored after a resume", "issues restored after a resume"),

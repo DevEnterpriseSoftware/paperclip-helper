@@ -171,7 +171,7 @@ test("status and health read the service's status file", async (t) => {
     heartbeatAt: new Date().toISOString(),
     relay: { on: false },
     watchdog: {
-      on: true, lastTickAt: new Date().toISOString(), nudges: 3, heals: 1, lastTickMs: 40,
+      on: true, lastTickAt: new Date().toISOString(), nudges: 3, heals: 1, lastTickMs: 40, ciLoopsRestored: 1, ciBackstops: 2, ciBackstopsPulled: 1, ciBackstopsRaised: 1,
       lastTick: {
         requests: 412, shared: 138,
         checks: [{ name: "hand-offs", ms: 12_340, requests: 210 }, { name: "blocked issues", ms: 900, requests: 1 }],
@@ -191,7 +191,10 @@ test("status and health read the service's status file", async (t) => {
   assert.match(lines, /^  Slowest parts: hand-offs 12\.3 s \(210 requests\), blocked issues 900 ms \(1 request\)\.$/m);
   assert.match(lines, /^  Slowest requests: GET \/api\/issues\/:id\/runs: 210 × 540 ms avg, 2.1 s max\.$/m);
   assert.match(lines, /^  GitHub reads since start: 30, 21 answered "not modified"/m);
-  assert.match(lines, /^  Since start: 3 nudges, 1 blocker repaired\.$/m);
+  assert.match(
+    lines,
+    /^  Since start: 3 nudges, 1 blocker repaired, 1 issue taken out of Paperclip's disposition repair, 2 CI backstop monitors scheduled \(1 brought forward for a finished run left unreported; 1 on an issue left in todo, moved to in progress\)\.$/m,
+  );
   assert.match(lines, /^Cost sync: on\. .*5 runs \(\$12\.34\) posted since start/m);
   assert.match(lines, /Not priced: gpt-9 \(2 runs\)/);
   assert.match(lines, /as Operator; key "paperclip-helper", no expiry/);

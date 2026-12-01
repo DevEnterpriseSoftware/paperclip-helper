@@ -18,6 +18,7 @@ import { escalatedReview } from "./board-held.mjs";
 import { PARTICIPANT_RECOVERY_CAUSE } from "./resume.mjs";
 import { pausedHoldWhy } from "./paused-holds.mjs";
 import { CONVERSATION_ADAPTERS, SUPPRESSED_REPAIR_SETTLE_MS } from "./release.mjs";
+import { dispositionEscalation, EXHAUSTED } from "./ci-runs.mjs";
 import { HAND_ON_CHECK_MS, unstartedHoldRemedy, unstartedHoldWhy } from "./unstarted-holds.mjs";
 
 const HAND_ON_CHECK_MIN = Math.round(HAND_ON_CHECK_MS / 60_000);
@@ -429,6 +430,20 @@ export function advise(facts) {
           "A plain comment is the decision Paperclip is waiting for: it moves the issue out of blocked and wakes the agent.",
         ],
         watchdog: auto,
+      };
+    }
+    // The disposition repair ran out: the watchdog's blocked-issues pass (6) restores it once (ci-runs.mjs restoreEscalation).
+    if (dispositionEscalation(recovery)) {
+      return {
+        what:
+          `Paperclip blocked this issue for you after its disposition repairs ran out (${EXHAUSTED}): ${who}'s runs ended with the issue in todo or in progress ` +
+          "and no next step Paperclip counts (a hand-off, done, or a wait such as a monitor). Usually nothing failed: the agent was waiting, often on CI, with the issue in todo.",
+        steps: [
+          comment(`${who}, please continue: <where the PR and its CI stand, and the next step>`),
+          `Or move the issue to todo, assigned to ${who}, with that comment (in progress with "changes requested" at your approval stage). Either starts an ordinary run.`,
+        ],
+        watchdog: auto,
+        autoNote: "The watchdog does this once per escalation, with the issue's PR and the result of its latest CI run; escalated again within a day, it leaves the issue to you.",
       };
     }
     return {

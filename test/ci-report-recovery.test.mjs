@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { minutesAgo, setup } from "./helpers.mjs";
 import { boardCard, ids, uuid } from "./fake-paperclip.mjs";
-import { startFakeGitHub } from "./fake-github.mjs";
+import { pull, startFakeGitHub } from "./fake-github.mjs";
 import { createWatchdog } from "../src/watchdog.mjs";
 
 async function watchdogEnv(t, extra = {}) {
@@ -259,6 +259,28 @@ test("blocked after the repair ran out of attempts: back to todo, assigned to th
   assert.deepEqual({ status: restore.body.status, assigneeAgentId: restore.body.assigneeAgentId }, { status: "todo", assigneeAgentId: w.carla.id });
   assert.match(restore.body.comment, /finished with \*\*failure\*\*.*look at its failed jobs/s);
   assert.doesNotMatch(restore.body.comment, /card/);
+});
+
+test("blocked under Paperclip's escalation: restored once, by the escalation's restore (the blocked-issues pass), not twice", async (t) => {
+  const env = await watchdogEnv(t);
+  const w = waitingOnCi(env);
+  await reported(env, w);
+  endedInRecovery(env, w, { where: "blocked", card: false, code: "unchanged_source_state_exhausted" });
+  env.gh.pulls["org/app"] = [pull(188, { head: { ref: "acm-192", sha: "c0de12341" } })];
+  env.db.recoveryActions[w.issue.id] = {
+    id: uuid(), kind: "deliberate_wait_without_target", status: "active", ownerType: "board", returnOwnerAgentId: w.carla.id,
+    wakePolicy: { type: "board_escalation", reason: "unchanged_source_state_exhausted" }, evidence: { terminalReason: "unchanged_source_state_exhausted", sourceAttemptCount: 2 },
+  };
+  await env.watchdog.tick();
+  assert.equal(env.db.patches.filter((p) => p.issueId === w.issue.id && p.body.status).length, 0, "not this check's: quiet a stall window first");
+  env.later(2);
+  await env.watchdog.tick();
+  const restores = env.db.patches.filter((p) => p.issueId === w.issue.id && p.body.status);
+  assert.equal(restores.length, 1);
+  assert.equal(restores[0].body.status, "todo");
+  assert.match(restores[0].body.comment, /after 2 disposition repairs .*PR #188 \(.*\) is open\. Its latest CI run, ci run 30498202022 \(.*\), finished with \*\*success\*\*/s);
+  assert.ok(env.logs.some((l) => l.msg === "watchdog: restored normal execution after Paperclip's disposition repair ran out"));
+  assert.ok(!env.logs.some((l) => l.msg === "watchdog: restored normal execution after a CI report's wake ended in recovery"));
 });
 
 test("left alone: in review without a card, a code from before the report, a run still going, another owner, or a dry run", async (t) => {

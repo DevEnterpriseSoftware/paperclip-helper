@@ -47,6 +47,14 @@ test("advice: parked by recovery, with and without a kind the watchdog handles",
   assert.equal(stranded.steps[0], 'pch comment ACM-1 "Carla, please continue this issue."');
   assert.equal(stranded.watchdog, "auto");
 
+  const escalation = { kind: "deliberate_wait_without_target", ownerType: "board", wakePolicy: { type: "board_escalation", reason: "unchanged_source_state_exhausted" } };
+  const exhausted = advise(base({ issue: { status: "blocked", assigneeAgentId: A }, recovery: escalation }));
+  assert.match(exhausted.what, /after its disposition repairs ran out \(unchanged_source_state_exhausted\)/);
+  assert.match(exhausted.steps[0], /^pch comment ACM-1 "Carla, please continue/);
+  assert.equal(exhausted.watchdog, "auto");
+  assert.match(exhausted.autoNote, /once per escalation/);
+  assert.equal(advise(base({ issue: { status: "blocked", assigneeAgentId: A }, recovery: escalation, config: { watchdog: false } })).watchdog, "manual");
+
   const review = advise(base({ issue: { status: "blocked", assigneeAgentId: A }, recovery: { kind: "stalled_review", ownerType: "board", nextAction: "Inspect the evidence" } }));
   assert.match(review.what, /stalled_review/);
   assert.equal(review.steps[0], "Paperclip's own next action: Inspect the evidence");

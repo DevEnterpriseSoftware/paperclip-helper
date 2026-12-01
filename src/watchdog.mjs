@@ -48,8 +48,10 @@
 //    (stranded_assigned_issue: "Automatic recovery blocked") and marks the issue
 //    blocked. Nothing un-parks it when the agent comes back. A board comment is
 //    the decision Paperclip is waiting for, so once the agent is available the
-//    watchdog comments, or delivers the saved messages if there are any. Any
-//    other kind of recovery action is only reported.
+//    watchdog comments, or delivers the saved messages if there are any. An issue
+//    Paperclip blocked because its disposition repair ran out of attempts
+//    (unchanged_source_state_exhausted) is restored once by 11's restoreEscalation,
+//    with its PR's CI state. Any other kind of recovery action is only reported.
 //
 // 7. Holds Paperclip can never release by itself. A run that stopped without a
 //    process id or stop record Paperclip can check (cut off at a hand-off, or an
@@ -119,7 +121,8 @@
 //    up their runner, before checkout, when another PR's run failed the same way
 //    on that runner, is a runner problem: the board is told once (a day) per
 //    runner, the agent that it isn't its PR, and nothing is re-run. While the run
-//    is still going, an issue in progress gets a Paperclip monitor of the
+//    is still going, an issue in progress (or one its agent left in
+//    todo, moved to in progress for it) gets a Paperclip monitor of the
 //    watchdog's own, WATCHDOG_CI_BACKSTOP_MIN out (a backstop): Paperclip's
 //    disposition guard counts it as a live path, so the agent isn't woken to
 //    "repair" its wait nor the issue escalated to the board. It replaces an agent's
@@ -335,7 +338,9 @@ const record = {
   ciRerunFail: (repo, run) => `ci-rerun-fail:${repo}#${run.id}`, // GitHub refused a re-run, reported once
   ciBackstop: (issue) => `ci-backstop:${issue.id}`, // the watchdog's backstop monitor on the issue: { count, at, run, agentId, replaced, monitor } (monitor: as scheduled, for a release to put back)
   ciClear: (issue) => `ci-clear:${issue.id}`, // a monitor left standing with a CI run's report, cleared once the agent's run for it has started: { count, at, companyId, identifier, agentId, run, notes, backstop, pulled }
+  ciRaise: (issue, runKey) => `ci-raise:${issue.id}:${runKey}`, // moves of an issue left in todo to in progress with the backstop, per CI run: { count, at }
   ciRestore: (issueId, runId) => `ci-restore:${issueId}:${runId}`, // the one restore of normal execution after a CI report's wake ended in recovery: { count, at, companyId, left }
+  escalationRestore: (issueId, actionId) => `escalation-restore:${issueId}:${actionId}`, // the one restore of normal execution after Paperclip escalated a disposition repair that ran out: { count, at, companyId, left }
   answer: (card) => `answer:${card.id}`, // the return of an issue whose card you answered on your review
   escalated: (issue) => `escalated:${issue.id}`, // returns of reviews Paperclip escalated to you, per issue
   escalatedSeen: (issue, decisionId) => `escalated-seen:${issue.id}:${decisionId ?? "?"}`, // one return per escalation, or its report
@@ -362,7 +367,7 @@ export function createWatchdog(outerCtx, state, deps = {}) {
   const records = state.nudges;
   const stats = {
     ticks: 0, lastTickAt: null, lastTickMs: null, nudges: 0, heals: 0, stuck: 0, retries: 0, releases: 0, deadLinks: 0, questions: 0,
-    ciReports: 0, ciReruns: 0, ciBackstops: 0, ciBackstopsPulled: 0, selfWakes: 0, returned: 0, resumed: 0, limitPauses: 0, limitResumes: 0, reopened: 0, wipes: 0, pausedHolds: 0,
+    ciReports: 0, ciReruns: 0, ciBackstops: 0, ciBackstopsPulled: 0, ciBackstopsRaised: 0, selfWakes: 0, returned: 0, resumed: 0, limitPauses: 0, limitResumes: 0, reopened: 0, wipes: 0, pausedHolds: 0,
     runnerProblems: 0, readyNotes: 0, worktreeLinkNotes: 0, unstartedHolds: 0, suppressedRepairs: 0, ciLoopsRestored: 0, lastError: null,
     // The last tick's requests, how many were answered from what the tick had already
     // read, its slowest checks and its slowest kinds of request (for `pch status`).
@@ -739,6 +744,9 @@ export function createWatchdog(outerCtx, state, deps = {}) {
       });
       return;
     }
+    // Paperclip's disposition repair ran out of attempts and it blocked the issue for the
+    // board: restored once, with the PR's CI state (11, ci-runs.mjs).
+    if (await ciRunsCheck.restoreEscalation(issue, action, agents, companyId)) return;
     if (action.kind !== "stranded_assigned_issue" || action.ownerType !== "board") {
       // Relative worktree links: 20 tells the board once per checkout instead.
       const validation = action.kind === WORKSPACE_VALIDATION ? validationOf(action) : null;
