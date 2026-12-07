@@ -10,6 +10,7 @@ const TRUE = /^(1|true|yes|on)$/i;
 const FALSE = /^(0|false|no|off)$/i;
 
 export const DEFAULT_KEEP_OPEN_MARKER = "Merge does not complete this issue";
+export const DEFAULT_COMPLETES_MARKER = "Merge completes this issue";
 
 export function loadConfig(env = process.env) {
   const problems = [];
@@ -181,6 +182,10 @@ export function loadConfig(env = process.env) {
     relayMergeKeepOpenMarker: env.RELAY_MERGE_KEEP_OPEN_MARKER === undefined ? DEFAULT_KEEP_OPEN_MARKER : env.RELAY_MERGE_KEEP_OPEN_MARKER.trim(),
     // Nor does it finish an issue with open child issues (off by default).
     relayMergeKeepOpenChildren: bool("RELAY_MERGE_KEEP_OPEN_CHILDREN", false),
+    // A hand-off that says the merge finishes the issue with this phrase (any case): what
+    // watchdog 23 needs to approve an issue your merge's own decision went past. Set but
+    // empty: never.
+    relayMergeCompletesMarker: env.RELAY_MERGE_COMPLETES_MARKER === undefined ? DEFAULT_COMPLETES_MARKER : env.RELAY_MERGE_COMPLETES_MARKER.trim(),
     // Notes that need nothing from the agent (PR opened, closed, merged by someone
     // else) go in the issue's "pull-requests" document, which wakes nobody, not in a
     // comment, which wakes the assignee.
@@ -194,6 +199,13 @@ export function loadConfig(env = process.env) {
     watchdogHealFailedFinalize: bool("WATCHDOG_HEAL_FAILED_FINALIZE", true),
     watchdogRetryDeferred: bool("WATCHDOG_RETRY_DEFERRED", true),
     watchdogReleaseHolds: bool("WATCHDOG_RELEASE_HOLDS", true),
+    // 22: keep a hold whose agent waits on CI under the backstop until the run finishes (up to 1.21).
+    watchdogKeepHoldsForCi: bool("WATCHDOG_KEEP_HOLDS_FOR_CI", false),
+    // 23: approve an issue back at your approval stage after you merged its PR.
+    watchdogApproveMerged: bool("WATCHDOG_APPROVE_MERGED", true),
+    // 10: answer a card asked of the board because the teammate it was for was paused,
+    // once the teammate is back: ask them directly.
+    watchdogPausedAddresseeCards: bool("WATCHDOG_PAUSED_ADDRESSEE_CARDS", true),
     watchdogClearDeadLinks: bool("WATCHDOG_CLEAR_DEAD_LINKS", true),
     // Give an agent an issue for each question card a teammate addressed to it
     // that Paperclip never delivered (its wake is cancelled for a non-assignee).

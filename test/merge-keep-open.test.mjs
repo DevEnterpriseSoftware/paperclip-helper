@@ -216,3 +216,57 @@ test("no unfinished work, the marker, or an approval that isn't the last stage: 
   await env.relay.handle("pull_request", merged(early, 32));
   assert.doesNotMatch(env.db.patches.at(-1).body.comment, /Closed on merge/);
 });
+
+// ---------------------------------------------------------------- what the hand-off says, read as a statement
+
+test("keepOpenSaid: the marker as a statement, not as a question answered no", async () => {
+  const { keepOpenSaid, completesSaid } = await import("../src/decisions.mjs");
+  const said = (text) => keepOpenSaid(text, MARKER);
+  assert.ok(said(`${MARKER}.`));
+  assert.ok(said(`${MARKER}: after merge, the follow-up record needs updating.`), "the reason after a colon");
+  assert.ok(said(`${MARKER}; hand it back after merge.`));
+  assert.ok(said(`${MARKER} because the rollout remains.`));
+  assert.ok(said(`Release checks remain; ${MARKER.toLowerCase()}.`));
+  assert.ok(!said(`${MARKER}: no, this PR is all of it.`), "a hand-off template's field answered no");
+  assert.ok(!said(`**${MARKER}:** no.`));
+  assert.ok(!said(`${MARKER}? No: the merge is all of it.`));
+  assert.ok(!said(`${MARKER}: false`));
+  assert.ok(!said(`${MARKER} - n/a`));
+  assert.ok(!said(`**${MARKER}:** **No** (this PR is all of it).`), "bold around the answer too");
+  assert.ok(!said(`| ${MARKER} | No |`), "a table row");
+  assert.ok(!said(`${MARKER}: \`no\``));
+  assert.ok(!said(`${MARKER}: No\nThis PR is all of it.`));
+  assert.ok(said(`${MARKER}: no further PRs, but the rollout remains.`), "\"no\" starting a sentence isn't an answer");
+  assert.ok(said(`${MARKER}: none of the proofs have run yet.`));
+  assert.ok(!said("Merge completes this issue."));
+  assert.ok(!said(""));
+  assert.ok(said(`${MARKER}: no, it doesn't: wait. ${MARKER}.`), "a later plain statement counts");
+
+  assert.ok(completesSaid("Merge completes this issue.", "Merge completes this issue"));
+  assert.ok(completesSaid("The merge completes this issue. Nothing else is needed.", "Merge completes this issue"));
+  assert.ok(!completesSaid("Merge completes this issue's code work; the deploy remains.", "Merge completes this issue"), "only part of it");
+  assert.ok(!completesSaid("**Merge completes this issue:** **No** (the rollout remains).", "Merge completes this issue"));
+  assert.ok(!completesSaid("Merge completes this issue? Not yet: the rollout remains.", "Merge completes this issue"));
+  assert.ok(!completesSaid("Merge completes this issue: No\nThe rollout remains.", "Merge completes this issue"));
+  assert.ok(!completesSaid("Merge completes this issue only partially.", "Merge completes this issue"));
+  assert.ok(completesSaid("**Merge completes this issue:** yes.", "Merge completes this issue"));
+  for (const t of ["Merge completes this issue? TBD", "Merge completes this issue: unsure, the owner decides", "Merge completes this issue: maybe", "Merge completes this issue: Partial",
+    "**Merge completes this issue:** ?", "| Merge completes this issue | ❌ |", "Merge completes this issue: ✗", "- [ ] Merge completes this issue",
+    "Merge completes this issue (after the deploy step)", "Merge completes this issue after the migration runs", "Merge completes this issue; the rollout remains."]) {
+    assert.ok(!completesSaid(t, "Merge completes this issue"), t);
+  }
+  for (const t of ["Merge completes this issue", "**Merge completes this issue.**", "- [x] Merge completes this issue", "| Merge completes this issue | ✅ |", "Merge completes this issue: true", "PR #12 merged. Merge completes this issue!\nThanks."]) {
+    assert.ok(completesSaid(t, "Merge completes this issue"), t);
+  }
+  assert.ok(!completesSaid(`${MARKER}.`, "Merge completes this issue"));
+  assert.ok(!completesSaid("Merge completes this issue: no, a cutover remains.", "Merge completes this issue"));
+  assert.ok(!completesSaid("Merge completes this issue.", ""), "no marker set: never");
+});
+
+test("a hand-off that answers the marker with no: the merge approves the issue, not a hand-back", async (t) => {
+  const env = await keepEnv(t);
+  const issue = inReview(env, { handOff: `Ready for review: PR #12 at 0a1b2c3, CI green.\n\n${MARKER}: no, this PR is all of it.` });
+  const result = await env.relay.handle("pull_request", merged(issue, 41));
+  assert.equal(result.action, "approve");
+  assert.equal(issue.status, "done");
+});

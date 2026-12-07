@@ -38,6 +38,9 @@ const HAND_OFF_SLACK_MS = 2 * 60_000;
 // The issue statuses a merge may close when its review stages were wiped.
 const CLOSABLE = new Set(["todo", "in_progress", "in_review"]);
 
+// Your merge of a PR, as the relay records it for watchdog 23: "merged:org/app#12".
+export const mergedKey = (repo, number) => `merged:${String(repo).toLowerCase()}#${number}`;
+
 // ---------------------------------------------------------------- a blocked issue whose PR has merged
 
 // Paperclip blocks an issue for the board when its agent's runs keep ending with no next
@@ -49,8 +52,8 @@ const CLOSABLE = new Set(["todo", "in_progress", "in_review"]);
 // Both `pch approve` and your merge of the PR (the relay) do it.
 
 // The issue's pull requests (prRefs: its work products, its last 20 comments and the
-// relay's notes) as GitHub has them: { merged, open }, each [{ repo, number, url }]. A PR
-// GitHub doesn't show is left out.
+// relay's notes) as GitHub has them: { merged, open, closed } (closed: without merging),
+// each [{ repo, number, url, pull }]. A PR GitHub doesn't show is left out.
 export async function issuePulls({ api, config, github }, issue) {
   const [products, comments, notes] = await Promise.all([
     api.request("GET", `/api/issues/${issue.id}/work-products`).catch(() => []),
@@ -60,14 +63,16 @@ export async function issuePulls({ api, config, github }, issue) {
   const refs = prRefs({ workProducts: products, texts: [...(Array.isArray(comments) ? comments : []).map((c) => c?.body), notes] }, config.repos);
   const merged = [];
   const open = [];
+  const closed = [];
   for (const ref of refs) {
     const p = await github.pull(ref.repo, ref.number).catch(() => null);
     if (!p) continue;
-    const pr = { repo: ref.repo, number: p.number ?? ref.number, url: p.html_url ?? null };
+    const pr = { repo: ref.repo, number: p.number ?? ref.number, url: p.html_url ?? null, pull: p };
     if (p.merged || p.merged_at) merged.push(pr);
     else if ((p.state ?? "open") === "open") open.push(pr);
+    else closed.push(pr);
   }
-  return { merged, open };
+  return { merged, open, closed };
 }
 
 // Why a blocked issue can't simply go back to its approval stage, or null when it can:
@@ -104,6 +109,57 @@ export function isWorkProductOf(wp, pr) {
     (String(wp.metadata?.repo ?? "").toLowerCase() === repo && Number(wp.metadata?.number) === number) ||
     String(wp.externalId ?? "").toLowerCase() === `${repo}#${number}`
   );
+}
+
+// What a hand-off says about the merge, read as a statement. Agents often write the
+// keep-open marker as a field of their hand-off template and answer it: "Merge does not
+// complete this issue: no, this PR is all of it." A plain substring match read that as
+// the marker. An occurrence counts unless an answer of no follows it at once: "no",
+// "false", "none", "n/a" or "not applicable", on its own (followed by punctuation, a
+// bracket, a table bar, a line break or the end of the text, so "no further PRs, but…"
+// is still a statement), with any colon, dash, question mark, table bar or bold, italic
+// or code markup before or after it. Case doesn't matter.
+const ANSWERED_NO = /^[\s*_`|:?=\-–—]*(?:no|false|none|n\/a|not applicable)[*_`]*(?=[ \t]*(?:[,.;:!()|\-–—\n]|$))/i;
+
+// Where the marker occurs in the text, as statements: the text after each occurrence.
+function statements(text, marker) {
+  const want = String(marker ?? "").trim().toLowerCase();
+  if (!want) return [];
+  const raw = String(text ?? "");
+  const hay = raw.toLowerCase();
+  const out = [];
+  for (let at = hay.indexOf(want); at !== -1; at = hay.indexOf(want, at + want.length)) {
+    const rest = raw.slice(at + want.length, at + want.length + 200);
+    if (!ANSWERED_NO.test(rest)) out.push(rest);
+  }
+  return out;
+}
+
+// The text says the merge doesn't finish the issue (RELAY_MERGE_KEEP_OPEN_MARKER). Read
+// generously: a marker misread as said only hands the issue back to its implementer.
+export const keepOpenSaid = (text, marker) => statements(text, marker).length > 0;
+
+// The text says the merge finishes it (RELAY_MERGE_COMPLETES_MARKER). Read strictly,
+// since watchdog 23 approves on it, by what is allowed rather than what is ruled out:
+// the phrase, with any bold, italic or code markup around it, ending a sentence (a full
+// stop, an exclamation mark, a line break or the end of the text), or answered yes
+// ("yes", "true", ✅, ✔ or ☑, after an optional colon, dash or table bar). Anything else
+// (more words, "TBD", "?", ❌, a bracket) isn't said, nor is an unticked checkbox
+// ("- [ ]") before it on its line.
+const ENDS_SENTENCE = /^[*_`]*[ \t]*(?:[.!][*_`]*[ \t]*(?:\n|$|\s)|\n|$)/;
+const ANSWERED_YES = /^[*_`]*[ \t]*[:|=\-–—]?[*_`\s]*(?:yes\b|true\b|✅|✔|☑)/i;
+export function completesSaid(text, marker) {
+  const want = String(marker ?? "").trim().toLowerCase();
+  if (!want) return false;
+  const raw = String(text ?? "");
+  const hay = raw.toLowerCase();
+  for (let at = hay.indexOf(want); at !== -1; at = hay.indexOf(want, at + want.length)) {
+    const line = raw.slice(raw.lastIndexOf("\n", at) + 1, at);
+    if (/\[ \]/.test(line)) continue;
+    const rest = raw.slice(at + want.length, at + want.length + 40);
+    if (ENDS_SENTENCE.test(rest) || ANSWERED_YES.test(rest)) return true;
+  }
+  return false;
 }
 
 // Work an issue's description still lists as not done, in a few words ("2 open
@@ -417,12 +473,14 @@ export function createDecisions(ctx) {
   // { children: [identifiers] } when it has open child issues
   // (RELAY_MERGE_KEEP_OPEN_CHILDREN). A PR that is only one step of a longer issue
   // would otherwise close it, release its dependants and wake nobody.
-  async function mergeKeepsOpen(issue) {
-    const marker = config.relayMergeKeepOpenMarker.toLowerCase();
+  // With { handOffOnly: true }, only the hand-off counts (watchdog 23: an issue handed back
+  // after the merge, whose description may still carry the marker from before it).
+  async function mergeKeepsOpen(issue, { handOffOnly = false } = {}) {
+    const marker = config.relayMergeKeepOpenMarker;
     if (marker) {
       const full = (await api.request("GET", `/api/issues/${issue.id}`).catch(() => null)) ?? issue;
-      const texts = [full.description, full.executionState?.reviewRequest?.instructions, ...(await handOffTexts(full))];
-      if (texts.some((t) => String(t ?? "").toLowerCase().includes(marker))) return { marker: true };
+      const texts = [...(handOffOnly ? [] : [full.description, full.executionState?.reviewRequest?.instructions]), ...(await handOffTexts(full))];
+      if (texts.some((t) => keepOpenSaid(t, marker))) return { marker: true };
     }
     if (config.relayMergeKeepOpenChildren) {
       const rows = await api.request("GET", `/api/companies/${issue.companyId}/issues?parentId=${issue.id}&limit=100`).catch(() => null);
@@ -668,5 +726,5 @@ export function createDecisions(ctx) {
     return addComment(target?.issue?.identifier ?? identifiers[0], comment);
   }
 
-  return { resolveTarget, resolveOwner, ownsPr, decide, addNote, addComment, commentOnTarget };
+  return { resolveTarget, resolveOwner, ownsPr, decide, addNote, addComment, commentOnTarget, mergeKeepsOpen, handOffTexts };
 }

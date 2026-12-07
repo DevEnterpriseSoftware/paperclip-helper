@@ -139,6 +139,7 @@ The rule lives in `server/src/services/issue-execution-policy.ts`:
 - **Answering a question card** (`POST /api/issues/:id/interactions/:interactionId/respond`, `respondIssueThreadInteractionSchema`): `{ answers: [{ questionId, optionIds, otherText }], summaryMarkdown? }`. A typed answer goes in `otherText`; the UI sends `optionIds: []` with it (`IssueThreadInteractionCard.tsx`), and for a text question (`answerMode: "text"`) Paperclip reads only `otherText` (`prepareQuestionInteractionAnswers`, `services/question-interaction-answers.ts`). A text question is stored with one free-text option, `paperclip_text_answer` (`question-set.ts`). A field called `text` is ignored, so the question counts as unanswered. (main)
 - **Answered cards** carry `resolvedAt`, `resolvedByUserId` or `resolvedByAgentId`, and `result`: `answers[] { questionId, optionIds, otherText }` and `summaryMarkdown` for questions (options are `payload.questions[].options[] { id, label }`), `outcome`/`reason` for confirmations, `items[] { verdict, reason }` for verdicts. Statuses `answered`, `accepted` and `rejected` are a person's or agent's answer. (main, 2026-10-21)
 - **Any run of the addressee can answer it,** on whatever issue the run is for: `POST /api/issues/:id/interactions/:interactionId/respond` (questions), `/accept`, `/reject`, `/verdicts`. The resolver check wants an authenticated run of that agent in the same company, not a run on the card's issue (`assertAgentInteractionRunAttribution`). Answering wakes the issue's assignee with the result. A board user can answer too.
+- **A card addressed to a paused agent is refused** (seen on 2026.1117.0, with agents paused for a machine restart): the asking agent gets an error that the addressee is paused, and typically asks the board instead, with a card addressed to nobody whose question names the paused teammate ("Who can rule on the plan while Gilfoyle is paused?"; "Paperclip refuses my card to Gilfoyle because his agent is paused"). Such a card waits in **Decisions** after the teammate is resumed. A board answer with `otherText` and `optionIds: []` on each question that takes a typed answer (`allowOther`, or a `freeText` option) resolves it and wakes the issue's assignee. Watchdog 10 gives that answer from 1.22.0.
 - **`POST /api/companies/:id/issues`** with `{ title, description, assigneeAgentId, status: "todo", projectId, priority }` from a board key creates an issue and wakes its assignee. With no parent and no workspace field it inherits no execution workspace. (live, 2026.1012.0)
 
 ## Comments and wakes
@@ -290,6 +291,14 @@ Suggested text for an issue on paperclipai/paperclip:
 - **PR work products are separate.** `GET /api/issues/:id/work-products` returns a bare array (`server/src/services/work-products.ts`). A PR's has `type: "pull_request"`, `url`, a free-text `externalId`, and `metadata.repo` (`owner/repo`) with `metadata.number`. (2026.916.1)
   - **Paperclip never creates them by itself.** Agents do, because its bundled skill tells them to (`skills/paperclip/SKILL.md`), with no convention for `externalId`.
   - **So the relay matches a work product to a PR** by its URL, or by repository and number, and never by a bare number, which could belong to any repository.
+
+## Who changed an issue's status
+
+- **A status change made with a comment is logged as the comment's.** `PATCH /api/issues/:id` with `status` and `comment` logs `issue.updated` with `details.source: "comment"` (and `issue.comment_added`), the actor the key's user for a board key: so the relay's own decisions show as the board's, `source: "comment"`. A move without a comment has no such source. Watchdog 23 counts only the latter, and leaves comments to its comment check. (live, 2026.1117.0)
+
+## Who merged a PR (GitHub)
+
+- **A merge-queue merge is credited to the queue's bot.** `GET /repos/:owner/:repo/pulls/:n` has `merged_by: { login: "github-merge-queue[bot]" }` for a PR the merge queue merged ([GitHub changelog, 2023-06-21](https://github.blog/changelog/2023-06-21-merges-by-pull-request-merge-queue-now-attributed-to-the-github-merge-queue-bot)), whoever queued it. The `pull_request` `closed` webhook for that merge is sent with the person who queued the PR as `sender` (seen on this helper's relay: approvals recorded for PRs the owner queued). So only the relay, at merge time, can tell a merge you queued from one an agent queued; it keeps a record of each of your merges for a week (`merged:<repo>#<n>` in the state file's merge-queue section, from 1.22.0) for watchdog 23.
 
 ## Agents
 

@@ -295,7 +295,7 @@ EOF
   } >"$1"
 }
 
-MANAGED="PCH_UID PCH_GID PCH_IMAGE PAPERCLIP_API PAPERCLIP_PUBLIC_URL RELAY GITHUB_WEBHOOK_SECRET GITHUB_OWNER_LOGIN GITHUB_REPOS ISSUE_PREFIXES RELAY_LINK_PRS RELAY_FIX_CONFLICTS RELAY_MERGE_QUEUE RELAY_REQUEUE_ON_INFRA_DROP RELAY_DONE_WITHOUT_STAGES RELAY_QUIET_NOTES GITHUB_TOKEN GITHUB_TOKEN_FILE GITHUB_TOKEN_HOST_FILE RELAY_HOST RELAY_PORT RELAY_PATH WATCHDOG WATCHDOG_INTERVAL_SEC WATCHDOG_STALL_SEC WATCHDOG_MAX_NUDGES WATCHDOG_HEAL_FAILED_FINALIZE WATCHDOG_RETRY_DEFERRED WATCHDOG_RELEASE_HOLDS WATCHDOG_CLEAR_DEAD_LINKS WATCHDOG_ROUTE_QUESTIONS WATCHDOG_CI_RUNS WATCHDOG_CI_RERUN_JOBS WATCHDOG_CI_RERUN_MAX WATCHDOG_CI_BACKSTOP_MIN WATCHDOG_DELIVER_ANSWERS WATCHDOG_RETURN_ESCALATED_REVIEWS WATCHDOG_CANCELLED_BLOCKERS WATCHDOG_RESUME_SWEEP WATCHDOG_RESUME_SWEEP_LIMIT WATCHDOG_RESUME_SETTLE_MIN WATCHDOG_USAGE_LIMIT_PAUSE WATCHDOG_LIMIT_RESUME_GRACE_MIN WATCHDOG_LIMIT_TIME_ZONE WATCHDOG_NOTIFY_ISSUE WATCHDOG_STAGES_WIPE WATCHDOG_REPORT_READY_TO_MERGE WATCHDOG_WORKTREE_LINKS WATCHDOG_SELF_WAKES COST_SYNC COST_SYNC_SINCE"
+MANAGED="PCH_UID PCH_GID PCH_IMAGE PAPERCLIP_API PAPERCLIP_PUBLIC_URL RELAY GITHUB_WEBHOOK_SECRET GITHUB_OWNER_LOGIN GITHUB_REPOS ISSUE_PREFIXES RELAY_LINK_PRS RELAY_FIX_CONFLICTS RELAY_MERGE_QUEUE RELAY_REQUEUE_ON_INFRA_DROP RELAY_DONE_WITHOUT_STAGES RELAY_QUIET_NOTES GITHUB_TOKEN GITHUB_TOKEN_FILE GITHUB_TOKEN_HOST_FILE RELAY_HOST RELAY_PORT RELAY_PATH WATCHDOG WATCHDOG_INTERVAL_SEC WATCHDOG_STALL_SEC WATCHDOG_MAX_NUDGES WATCHDOG_HEAL_FAILED_FINALIZE WATCHDOG_RETRY_DEFERRED WATCHDOG_RELEASE_HOLDS WATCHDOG_KEEP_HOLDS_FOR_CI WATCHDOG_CLEAR_DEAD_LINKS WATCHDOG_ROUTE_QUESTIONS WATCHDOG_PAUSED_ADDRESSEE_CARDS WATCHDOG_CI_RUNS WATCHDOG_CI_RERUN_JOBS WATCHDOG_CI_RERUN_MAX WATCHDOG_CI_BACKSTOP_MIN WATCHDOG_DELIVER_ANSWERS WATCHDOG_APPROVE_MERGED WATCHDOG_RETURN_ESCALATED_REVIEWS WATCHDOG_CANCELLED_BLOCKERS WATCHDOG_RESUME_SWEEP WATCHDOG_RESUME_SWEEP_LIMIT WATCHDOG_RESUME_SETTLE_MIN WATCHDOG_USAGE_LIMIT_PAUSE WATCHDOG_LIMIT_RESUME_GRACE_MIN WATCHDOG_LIMIT_TIME_ZONE WATCHDOG_NOTIFY_ISSUE WATCHDOG_STAGES_WIPE WATCHDOG_REPORT_READY_TO_MERGE WATCHDOG_WORKTREE_LINKS WATCHDOG_SELF_WAKES COST_SYNC COST_SYNC_SINCE"
 # Old names of managed settings: read once (pick), then dropped from .env.
 RETIRED="WATCHDOG_LIMIT_PAUSE"
 
@@ -617,8 +617,11 @@ main() {
   WATCHDOG_HEAL_FAILED_FINALIZE="$(pick WATCHDOG_HEAL_FAILED_FINALIZE true)"
   WATCHDOG_RETRY_DEFERRED="$(pick WATCHDOG_RETRY_DEFERRED true)"
   WATCHDOG_RELEASE_HOLDS="$(pick WATCHDOG_RELEASE_HOLDS true)"
+  # shellcheck disable=SC2034  # written to .env by write_env
+  WATCHDOG_KEEP_HOLDS_FOR_CI="$(pick WATCHDOG_KEEP_HOLDS_FOR_CI false)"
   WATCHDOG_CLEAR_DEAD_LINKS="$(pick WATCHDOG_CLEAR_DEAD_LINKS true)"
   WATCHDOG_ROUTE_QUESTIONS="$(pick WATCHDOG_ROUTE_QUESTIONS true)"
+  WATCHDOG_PAUSED_ADDRESSEE_CARDS="$(pick WATCHDOG_PAUSED_ADDRESSEE_CARDS true)"
   WATCHDOG_CI_RUNS="$(pick WATCHDOG_CI_RUNS true)"
   WATCHDOG_CI_RERUN_JOBS="$(pick WATCHDOG_CI_RERUN_JOBS)"
   # shellcheck disable=SC2034  # written to .env by write_env
@@ -626,6 +629,7 @@ main() {
   # shellcheck disable=SC2034  # written to .env by write_env
   WATCHDOG_CI_BACKSTOP_MIN="$(pick WATCHDOG_CI_BACKSTOP_MIN 360)"
   WATCHDOG_DELIVER_ANSWERS="$(pick WATCHDOG_DELIVER_ANSWERS true)"
+  WATCHDOG_APPROVE_MERGED="$(pick WATCHDOG_APPROVE_MERGED true)"
   WATCHDOG_RETURN_ESCALATED_REVIEWS="$(pick WATCHDOG_RETURN_ESCALATED_REVIEWS false)"
   WATCHDOG_CANCELLED_BLOCKERS="$(pick WATCHDOG_CANCELLED_BLOCKERS true)"
   WATCHDOG_RESUME_SWEEP="$(pick WATCHDOG_RESUME_SWEEP true)"
@@ -675,6 +679,12 @@ main() {
     say "Paperclip never delivers a question card an agent addresses to a teammate who isn't the issue's"
     say "assignee: the card waits for good. \`pch blocked\` lists them either way."
     if confirm "Give the teammate an issue that asks it to answer the card (closed once it's answered)?" "$questions"; then WATCHDOG_ROUTE_QUESTIONS=true; else WATCHDOG_ROUTE_QUESTIONS=false; fi
+    if truthy "$WATCHDOG_ROUTE_QUESTIONS"; then
+      local paused_cards=y; truthy "$WATCHDOG_PAUSED_ADDRESSEE_CARDS" || paused_cards=n
+      say "Paperclip refuses a card addressed to a paused agent, so the asker sends it to you instead"
+      say "(\"Who can rule while <teammate> is paused?\")."
+      if confirm "Once that teammate is running again, answer such a card for you: ask them directly?" "$paused_cards"; then WATCHDOG_PAUSED_ADDRESSEE_CARDS=true; else WATCHDOG_PAUSED_ADDRESSEE_CARDS=false; fi
+    fi
     local ci=y; truthy "$WATCHDOG_CI_RUNS" || ci=n
     say "An agent that waits on a CI run often stops, or its monitor gives up, before the run finishes."
     say "This uses the GitHub token from the merge-conflict question above (it needs \"Actions: Read\"); without a token it stays off."
@@ -688,6 +698,11 @@ main() {
     local answers=y; truthy "$WATCHDOG_DELIVER_ANSWERS" || answers=n
     say "When you answer an agent's card while its issue waits on your review, Paperclip wakes you, not the agent."
     if confirm "Return such an issue to the agent with your answer (your \"changes requested\")?" "$answers"; then WATCHDOG_DELIVER_ANSWERS=true; else WATCHDOG_DELIVER_ANSWERS=false; fi
+    local merged=y; truthy "$WATCHDOG_APPROVE_MERGED" || merged=n
+    say "Your merge approves an issue once. One the merge sent back for the rest of its work, handed back"
+    say "to your approval stage after the merge, waits on you again. Only merges you made or queued count"
+    say "(the relay remembers them; needs the GitHub token)."
+    if confirm "Approve such an issue as your merge would have (only when its hand-off says nothing is left)?" "$merged"; then WATCHDOG_APPROVE_MERGED=true; else WATCHDOG_APPROVE_MERGED=false; fi
     local escalate=n; truthy "$WATCHDOG_RETURN_ESCALATED_REVIEWS" && escalate=y
     say "After 3 agent change requests in a row, Paperclip hands a review to you instead of back to the implementer."
     if confirm "Return such reviews to the implementer (at most $WATCHDOG_MAX_NUDGES times per issue)?" "$escalate"; then WATCHDOG_RETURN_ESCALATED_REVIEWS=true; else WATCHDOG_RETURN_ESCALATED_REVIEWS=false; fi

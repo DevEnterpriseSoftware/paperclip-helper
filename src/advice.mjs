@@ -314,10 +314,15 @@ export function advise(facts) {
   }
   // A run Paperclip's dispatch cancelled before it started: nothing to reconcile, and
   // nothing in Paperclip releases it (watchdog 22).
-  // A held issue whose agent waits on CI under the Helper's backstop: the watchdog (7, 22)
-  // keeps the hold until the run finishes, then releases it with the run's report.
-  const ciHeld = hold && ciBackstop && config.watchdog !== false && config.watchdogReleaseHolds !== false
+  // A held issue whose agent waits on CI under the Helper's backstop: the watchdog (7, and
+  // 22 with WATCHDOG_KEEP_HOLDS_FOR_CI) keeps the hold until the run finishes, then
+  // releases it with the run's report. 22 otherwise releases it now, the backstop put back.
+  const ciWaits = hold && ciBackstop && config.watchdog !== false && config.watchdogReleaseHolds !== false;
+  const ciHeld = ciWaits
     ? " The agent is waiting on CI under the Helper's backstop, so the watchdog keeps the hold until that run finishes: a release now would only wake it to say it is still waiting. Then it posts the run's report behind the hold and releases it, so the agent wakes once, with the result."
+    : "";
+  const ciNow = ciWaits && !config.watchdogKeepHoldsForCi
+    ? " The agent is waiting on CI under the Helper's backstop: the watchdog releases the hold without waiting for that run, with the issue back in progress under the backstop, which reports the run when it finishes."
     : "";
   if (hold && unstartedHold) {
     const { problems = [] } = unstartedHold;
@@ -362,7 +367,7 @@ export function advise(facts) {
       };
     }
     return {
-      what: unstartedHold.route === "lossless" ? `${what} The review is kept: Paperclip parked it with its stage pending.` : `${what}${ciHeld}`,
+      what: unstartedHold.route === "lossless" ? `${what} The review is kept: Paperclip parked it with its stage pending.` : `${what}${ciNow || ciHeld}`,
       steps: [
         `pch release ${identifier}   (shows the run and what releasing it does)`,
         unstartedHold.route === "lossless"
@@ -370,7 +375,9 @@ export function advise(facts) {
           : `pch release ${identifier} --apply   (records that the run performed nothing, moves the issue to todo and delivers the saved messages)`,
       ],
       watchdog: releasing ? "auto" : "manual",
-      autoNote: ciHeld && unstartedHold.route !== "lossless"
+      autoNote: ciNow && unstartedHold.route !== "lossless"
+        ? "The watchdog does this by itself while the CI run goes, the issue back in progress with the backstop (WATCHDOG_RELEASE_HOLDS), and tells the board; WATCHDOG_KEEP_HOLDS_FOR_CI keeps the hold until the run has finished instead."
+        : ciHeld && unstartedHold.route !== "lossless"
         ? "The watchdog does this by itself once the CI run has finished (WATCHDOG_RELEASE_HOLDS), with the run's report as the saved message, and tells the board."
         : unstartedHold.suppressed
           ? `The watchdog does this by itself once the hold has stood ${SUPPRESSED_REPAIR_SETTLE_MIN} minutes and the assignee is available (WATCHDOG_RELEASE_HOLDS), once per run, and tells the board.`

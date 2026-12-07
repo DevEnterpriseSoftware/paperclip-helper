@@ -102,6 +102,11 @@
 //    had no run on the issue since, the watchdog creates an issue assigned to the
 //    addressee that says which card to answer and how (see questions.mjs). It
 //    closes that issue once the card is answered or withdrawn. Once per card.
+//    Paperclip refuses a card addressed to a paused agent, so an agent asks the board
+//    instead ("Who can rule while Gilfoyle is paused?"). With
+//    WATCHDOG_PAUSED_ADDRESSEE_CARDS on, once that teammate has been resumed since the
+//    card was saved, isn't paused now and its resume has settled, the watchdog answers
+//    the card for the board: ask them directly. Once per card.
 //
 // 11. CI runs an agent waits on (ci-runs.mjs). An agent names a GitHub Actions
 //    run it waits on in its latest comment (or the latest that names one, or its
@@ -253,9 +258,11 @@
 //    run is another agent's than the assignee's, other issues block it, or any other
 //    review is pending: those are told to the board once, with what lifts them. A hold from a run that executed is
 //    reported once, an hour after it ended, unless 7 releases it. While the agent waits
-//    on a CI run still going under 11's backstop, the hold is kept (a release would
-//    only wake it to say it is still waiting); once the run has finished, its report is
-//    posted behind the hold and the release delivers it: one wake, with the result.
+//    on a CI run still going under 11's backstop, the hold is released all the same and
+//    the issue put back in progress with the backstop, which reports the run when it
+//    finishes (with WATCHDOG_KEEP_HOLDS_FOR_CI, kept until then, as up to 1.21); once the
+//    run has finished, its report is posted behind the hold and the release delivers it:
+//    one wake, with the result.
 //    A disposition repair Paperclip suppressed itself because the issue already had a
 //    durable path (wake reason issue_disposition_repair, "disposition repair
 //    suppressed", no usage, never started or cut off within 10 s) holds the issue the
@@ -263,6 +270,19 @@
 //    clears it and the board's Retry waits for good. Once it has stood 10 minutes, with
 //    the run the assignee's, nothing else running and no review pending, it is released
 //    as not performed, once per run; anything else is told to the board.
+//
+// 23. Issues back at your approval stage after your merge (merged-approvals.mjs). The
+//    relay approves the issue whose approval waits on you when you merge its PR. An
+//    issue the merge sent back for the rest of the work (the keep-open marker), or that
+//    was elsewhere when the PR merged, and that its agent then hands back to your
+//    approval stage, has nothing left to approve it; nor has one that waited on you for
+//    the same merge while the relay recorded it on another issue. With
+//    WATCHDOG_APPROVE_MERGED on, a GitHub token and GITHUB_OWNER_LOGIN, once per stall
+//    window: such an issue whose newest merged PR you merged (the relay's record, or
+//    GitHub's merged_by), with no PR of it open and the PR's branch not moved on, is
+//    approved as your merge would have been, once per hand-off, when it was handed back
+//    after the merge and that hand-off doesn't say there is more to do, or, waiting on
+//    you before the merge, its hand-off says the merge completes it. Else logged once.
 //
 // The loop breaker (wake-guard.mjs). Every nudge, release and re-send of saved messages asks first: once the
 // watchdog has woken the same issue twice within 30 minutes and nothing has moved on
@@ -280,9 +300,11 @@ import { createTickReads } from "./tick-reads.mjs";
 import { ACTIVE_RUN, activeOn, agentMention, onIssue, asleep, blockersWakeOf, every, mapLimit, pausedRefusal, ranRun, ts, WATCHDOG_SIGNATURE } from "./util.mjs";
 import { holdFacts, neverStarted, pausedHold, ranWork, releaseHold, releaseProblems, RECONCILIATION_CAUSE, suppressedRepair, unprovable } from "./release.mjs";
 import { clearLink, deadLinkWorkspaceId, isolatedWorkspacesEnabled, linkedWorkspace } from "./workspace.mjs";
-import { addresseeReached, cardText, pendingCards, QUESTION_STATUSES, relayIssue, strandedCard } from "./questions.mjs";
+import { addresseeReached, cardText, pausedAddressee, pendingCards, QUESTION_STATUSES, relayIssue, strandedCard, typedAnswers } from "./questions.mjs";
 import { createGitHub } from "./github.mjs";
 import { createCiRunsCheck, isBackstop, monitorPending } from "./ci-runs.mjs";
+import { createMergedApprovalCheck } from "./merged-approvals.mjs";
+import { createDecisions } from "./decisions.mjs";
 import { createWakeGuard } from "./wake-guard.mjs";
 import { createSelfWakeCheck } from "./self-wakes.mjs";
 import { createBoardHeldCheck, quote } from "./board-held.mjs";
@@ -337,6 +359,7 @@ const record = {
   deadLinkOwn: (issue, wsId) => `dead-link-own:${issue.id}:${wsId}`, // a link to the issue's own closed workspace, reported once
   deadLinkOff: () => "dead-link-off", // isolated workspaces off, so links can't be cleared: reported once a day
   question: (card) => `question:${card.id}`, // the issue that routed a stranded card to its addressee
+  pausedAddressee: (card) => `paused-addressee:${card.id}`, // a card for the board because a teammate was paused, answered
   scheduledWorkspace: (issue) => `workspace-scheduled:${issue.id}:${issue.workspaceBindingRevision ?? "?"}`, // nudges to start a run on a scheduled workspace
   ciRun: (issue, run) => `ci:${issue.id}:${run.id}:${run.run_attempt ?? 1}`, // the comment that a run the agent waits on finished
   ciRerun: (repo, run) => `ci-rerun:${repo}#${run.id}`, // re-runs of a run's flaky failed jobs: { count, at }
@@ -375,7 +398,7 @@ export function createWatchdog(outerCtx, state, deps = {}) {
   const stats = {
     ticks: 0, lastTickAt: null, lastTickMs: null, nudges: 0, heals: 0, stuck: 0, retries: 0, releases: 0, deadLinks: 0, questions: 0,
     ciReports: 0, ciReruns: 0, ciBackstops: 0, ciBackstopsPulled: 0, ciBackstopsRaised: 0, selfWakes: 0, returned: 0, resumed: 0, limitPauses: 0, limitResumes: 0, reopened: 0, wipes: 0, pausedHolds: 0,
-    runnerProblems: 0, readyNotes: 0, worktreeLinkNotes: 0, unstartedHolds: 0, suppressedRepairs: 0, ciLoopsRestored: 0, stuckPauses: 0, lastError: null,
+    runnerProblems: 0, readyNotes: 0, worktreeLinkNotes: 0, unstartedHolds: 0, suppressedRepairs: 0, ciLoopsRestored: 0, stuckPauses: 0, mergedApprovals: 0, pausedAddressees: 0, lastError: null,
     // The last tick's requests, how many were answered from what the tick had already
     // read, its slowest checks and its slowest kinds of request (for `pch status`).
     lastTick: null,
@@ -683,14 +706,19 @@ export function createWatchdog(outerCtx, state, deps = {}) {
   }
 
   // 7 and 22: a hold on an issue whose agent waits on CI under 11's backstop
-  // (ci-runs.mjs heldWait). While the run goes the hold is kept: a release would only
-  // wake the agent to say it is still waiting, and its run ending is the next repair and
-  // the next hold. Once the run has finished its report is posted behind the hold
-  // (reportHeld), for the release to deliver as the agent's one wake.
+  // (ci-runs.mjs heldWait). 7 keeps it while the run goes (its run may have done
+  // something, and a release wakes the agent only to say it is still waiting); so does
+  // 22 with WATCHDOG_KEEP_HOLDS_FOR_CI. 22's runs did nothing, and a hold left for the
+  // hours a CI run can take saves every message behind it and shows the issue as needing
+  // recovery: 22 releases it now, with the issue back in progress under the backstop,
+  // which wakes the agent with the run's report. Once the run has finished, its report is
+  // posted behind the hold (reportHeld), for the release to deliver as the agent's one wake.
   //   null                                 no such wait: release as before
-  //   { keep: true, wait }                 the run is still going (or GitHub didn't say)
+  //   { keep: true, wait }                 the run is still going (or GitHub didn't say): keep
+  //   { running: true, wait }              still going, 22: release now, the backstop put back
   //   { finished: true, wait, reported }   release now; `reported`: the report waits behind it
-  async function ciHold(facts, rule, agents) {
+  // `opts.keepIf()`: 22 keeps the hold all the same when it says so (no backstop to put back).
+  async function ciHold(facts, rule, agents, opts = {}) {
     if (!config.watchdogCiRuns || !github) return null;
     const { issue, hold } = facts;
     // Unreadable: released as before (the loop breaker still stands), never held for good.
@@ -701,6 +729,8 @@ export function createWatchdog(outerCtx, state, deps = {}) {
     if (!wait) return null;
     const ciRun = wait.run?.id ?? null;
     if (wait.state !== "finished") {
+      // Only a run GitHub says is going: one it didn't answer for is kept, as before.
+      if (rule === "22" && !config.watchdogKeepHoldsForCi && wait.state === "running" && !opts.keepIf?.()) return { running: true, wait };
       decision(issue, rule, `kept:${hold.runId}`, "watchdog: a hold on an issue waiting on CI is kept until the run finishes", {
         sourceRun: hold.runId, repo: wait.repo ?? null, ciRun, ciState: wait.state,
       });
@@ -1441,6 +1471,77 @@ export function createWatchdog(outerCtx, state, deps = {}) {
         log.warn("watchdog: routing a question card failed", { issue: issue.identifier ?? issue.id, card: card.id, error: err.message });
       }
     }
+    if (config.watchdogPausedAddresseeCards) await answerPausedAddressees(companyId, pending, agents);
+  }
+
+  // Cards an agent asked the board because the teammate it needed was paused (Paperclip
+  // refuses a card addressed to a paused agent): "Who can rule while Gilfoyle is paused?".
+  // Once that teammate is back (resumed since the card was saved, not paused now, its
+  // resume settled), the board's answer is always the same, so the watchdog gives it:
+  // ask them directly, with a card addressed to them (which 10 routes if Paperclip doesn't
+  // deliver it). Answering wakes the issue's assignee with it. Once per card; only a card
+  // whose every question takes a typed answer, anything else is logged and left to you.
+  async function answerPausedAddressees(companyId, pending, agents) {
+    const candidates = [...pending.values()].filter(({ card }) =>
+      !card.addresseeAgentId && !card.addresseeUserId && card.createdByAgentId && ts(card.createdAt) && now() - ts(card.createdAt) >= stallMs &&
+      !records.has(record.pausedAddressee(card)) && !dryRunSeen.has(record.pausedAddressee(card)));
+    if (!candidates.length) return;
+    let lifecycle = null; // agentId → { pausedAt, resumedAt } (ms), read once, only when there is a candidate
+    for (const { card, issue } of candidates) {
+      const who = issue.identifier ?? issue.id;
+      const teammate = pausedAddressee(card, agents);
+      if (!teammate || asleep(teammate) || resumes.settling(teammate.id)) continue;
+      // Paused when the card was saved, and resumed since: the latest pause before it, the
+      // latest resume after it.
+      lifecycle ??= await pausesAndResumes(companyId);
+      const seen = lifecycle?.get(teammate.id);
+      if (!seen?.pausedAt || !seen.resumedAt || !(seen.pausedAt <= ts(card.createdAt) && seen.resumedAt > ts(card.createdAt))) continue;
+      const key = record.pausedAddressee(card);
+      const asker = agents.get(card.createdByAgentId)?.name ?? "the asker";
+      const text =
+        `${teammate.name} is running again: ${teammate.name} was paused when you asked. Ask ${teammate.name} directly, with a card addressed to ${teammate.name}.` +
+        `\n\n${WATCHDOG_SIGNATURE}`;
+      const body = typedAnswers(card, text);
+      const extra = { issue: who, card: card.id, asker, teammate: teammate.name, question: cardText(card, 120) };
+      if (!body) {
+        records.set(key, { count: 1, at: now(), left: true });
+        state.touch();
+        log("watchdog: a card the board got because its teammate was paused takes no typed answer; left to you", extra);
+        continue;
+      }
+      if (config.dryRun) {
+        dryRunSeen.add(key);
+        log("watchdog: would answer a card the board got because its teammate was paused (dry run)", extra);
+        continue;
+      }
+      records.set(key, { count: 1, at: now() });
+      state.touch();
+      try {
+        await api.request("POST", `/api/issues/${issue.id}/interactions/${card.id}/respond`, body);
+      } catch (err) {
+        log.warn("watchdog: couldn't answer a card the board got because its teammate was paused; left to you", { ...extra, error: err.message });
+        continue;
+      }
+      stats.pausedAddressees = (stats.pausedAddressees ?? 0) + 1;
+      log("watchdog: answered a card the board got because its teammate was paused", extra);
+    }
+  }
+
+  // Each agent's latest pause and resume in Paperclip's activity log ("agent.paused",
+  // "agent.resumed"), in ms: agentId → { pausedAt, resumedAt }; null when Paperclip doesn't
+  // answer.
+  async function pausesAndResumes(companyId) {
+    const rows = await api.request("GET", `/api/companies/${companyId}/activity?entityType=agent&limit=500`).catch(() => null);
+    if (!Array.isArray(rows)) return null;
+    const out = new Map();
+    for (const row of rows) {
+      const field = row?.action === "agent.paused" ? "pausedAt" : row?.action === "agent.resumed" ? "resumedAt" : null;
+      if (!field || !row.entityId || !ts(row.createdAt)) continue;
+      const entry = out.get(row.entityId) ?? {};
+      entry[field] = Math.max(entry[field] ?? 0, ts(row.createdAt));
+      out.set(row.entityId, entry);
+    }
+    return out;
   }
 
   async function routeCard(companyId, card, issue, agents) {
@@ -1614,6 +1715,13 @@ export function createWatchdog(outerCtx, state, deps = {}) {
   const unstartedHolds = createUnstartedHoldCheck({ ctx, records, state, stats, dryRunSeen, record, agentFor, nudge, ciHold, wakeGuard });
   const pausedHolds = createPausedHoldCheck({ ctx, records, state, stats, dryRunSeen, record, agentFor, resumes, otherHolds: unstartedHolds });
 
+  // ---------------------------------------------------------------- 23. back at your approval stage after your merge
+
+  // Needs GitHub (the PRs) and your login (whose merge it was).
+  const mergedApprovals = config.watchdogApproveMerged && github && config.ownerLogin
+    ? createMergedApprovalCheck({ ctx, state, records, stats, dryRunSeen, github, decisions: createDecisions(ctx) })
+    : null;
+
   // ---------------------------------------------------------------- 19. PRs ready to queue
 
   const readyCheck = createReadyCheck({ ctx, records, state, stats, dryRunSeen, record, github });
@@ -1672,6 +1780,7 @@ export function createWatchdog(outerCtx, state, deps = {}) {
         await run("hand-offs", companyId, () => checkHandOffs(companyId, agents));
         if (config.watchdogRouteQuestions) await run("question cards", companyId, () => checkQuestions(companyId, agents));
         await run("waiting on you", companyId, () => boardHeld.check(companyId, agents));
+        if (mergedApprovals) await run("approvals after a merge", companyId, () => mergedApprovals.check(companyId));
         if (config.watchdogCiRuns) await run("CI runs", companyId, () => ciRunsCheck.check(companyId, agents));
         if (config.watchdogStagesWipe) await run("review stages", companyId, () => stagesCheck.check(companyId, agents));
         if (config.watchdogReportReadyToMerge) await run("ready to queue", companyId, () => readyCheck.check(companyId, agents));
@@ -1704,8 +1813,11 @@ export function createWatchdog(outerCtx, state, deps = {}) {
         healFailedFinalize: config.watchdogHealFailedFinalize,
         retryDeferred: config.watchdogRetryDeferred,
         releaseHolds: config.watchdogReleaseHolds,
+        keepHoldsForCi: config.watchdogKeepHoldsForCi,
         clearDeadLinks: config.watchdogClearDeadLinks,
         routeQuestions: config.watchdogRouteQuestions,
+        pausedAddresseeCards: config.watchdogRouteQuestions && config.watchdogPausedAddresseeCards,
+        approveMerged: config.watchdogApproveMerged ? (mergedApprovals ? true : "off: needs a GitHub token and GITHUB_OWNER_LOGIN") : false,
         ciRuns: config.watchdogCiRuns ? (github ? true : "off: no GitHub token (GITHUB_TOKEN or GITHUB_TOKEN_FILE)") : false,
         ciRerunJobs: config.watchdogCiRerunJobs || null,
         ciBackstopMin: config.watchdogCiRuns && github ? config.watchdogCiBackstopMin || "off" : null,

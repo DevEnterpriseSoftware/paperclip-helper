@@ -52,7 +52,7 @@ import { every, prLabel } from "./util.mjs";
 import { createGitHub, HELPER_MARK } from "./github.mjs";
 import { createConflictSweep } from "./conflicts.mjs";
 import { createMergeQueueHandler, QUEUE_BOT } from "./merge-queue.mjs";
-import { createDecisions, decisionNote } from "./decisions.mjs";
+import { createDecisions, decisionNote, mergedKey } from "./decisions.mjs";
 import { createWebhookServer } from "./webhook-server.mjs";
 import { findIdentifiers } from "./identifiers.mjs";
 
@@ -80,6 +80,15 @@ const heading = (kind, plain, pr) =>
   `${kind === "changes" ? "Changes requested" : kind === "approve" ? "Approved" : plain} on ${prLabel(pr)}`;
 
 // `answerWithinMs`: how long a webhook waits for its outcome (webhook-server.mjs).
+// Your merges, for watchdog 23 (merged-approvals.mjs): mergedKey → { at, by, sha, head,
+// branch, base, decided }, in the state file's merge-queue section, kept a week.
+export function mergedByOwner(state, repo, pr, { by, decided, at }) {
+  state.queue.set(mergedKey(repo, pr.number), {
+    at, by, decided, sha: pr.merge_commit_sha ?? null, head: pr.head?.sha ?? null, branch: pr.head?.ref ?? null, base: pr.base?.ref ?? null,
+  });
+  state.touch();
+}
+
 export function createRelay(ctx, state, { github, sleep, answerWithinMs } = {}) {
   const { config, log } = ctx;
   const prefixLabel = () => (ctx.prefixes().length ? ctx.prefixes().join("/") : "Paperclip");
@@ -185,13 +194,23 @@ export function createRelay(ctx, state, { github, sleep, answerWithinMs } = {}) 
       if (sender !== config.ownerLogin) {
         return addNote(identifier, `${prLabel(pr)} was merged by @${payload.sender.login}, not by the approver: ${pr.html_url}`);
       }
-      return decide({
+      // Your merge, kept a week (the state file's merge-queue section): an issue handed back
+      // to your approval stage after it is approved there by watchdog 23. GitHub can't say
+      // later that it was yours: it credits a merge-queue merge to the queue's bot.
+      // Recorded first, since a decision that fails (Paperclip down) was still your merge,
+      // then again with the issue the decision went to.
+      if (!config.dryRun) mergedByOwner(state, repo, pr, { by: payload.sender.login, decided: null, at: ctx.now() });
+      const result = await decide({
         pr,
         identifiers,
         kind: "approve",
         comment: `Approved: ${prLabel(pr)} merged into \`${pr.base?.ref}\` by @${payload.sender.login} (${pr.merge_commit_sha?.slice(0, 12) ?? "no sha"}).\n\n${pr.html_url}`,
         merged: true,
       });
+      if (!config.dryRun && ["approve", "changes", "done"].includes(result?.action)) {
+        mergedByOwner(state, repo, pr, { by: payload.sender.login, decided: result.identifier, at: ctx.now() });
+      }
+      return result;
     }
 
     if (event === "pull_request_review") {

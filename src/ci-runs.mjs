@@ -36,10 +36,12 @@
 // sets it blocked with the monitor in place. Any release wakes the agent (the move to
 // todo, the saved messages, Paperclip's continuation), and the agent has nothing to do
 // but say it is still waiting; a run that ends a moment before the backstop is back is
-// the next repair, the next suppression and the next hold. So while the run goes the
-// hold stays (heldWait, asked by watchdogs 7 and 22 before they release one), and once
-// it has finished the report is posted behind the hold and the release delivers it
-// (reportHeld): one wake, with the result. The record of the backstop outlives a move
+// the next repair, the next suppression and the next hold. So watchdogs 7 and 22 ask
+// heldWait before they release one: while the run goes, 7 keeps its hold, and 22 (whose
+// runs did nothing) releases it with the backstop put back on the issue in progress
+// before anything is delivered, so that one wake ends with the wait in place (with
+// WATCHDOG_KEEP_HOLDS_FOR_CI, 22 keeps it too); once the run has finished the report is
+// posted behind the hold and the release delivers it (reportHeld): one wake, with the result. The record of the backstop outlives a move
 // of the held issue to todo (a comment reopens it, and Paperclip clears the monitor),
 // so the wait is still known then.
 
@@ -871,7 +873,8 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
   // that reopened the held issue to todo cleared the monitor, not the wait). Bounded by
   // the backstop's own timeout: past it, the wait is over whatever CI says.
   //   null                                  no such wait: release as usual
-  //   { state: "running" | "unknown", ... } keep the hold (unknown: GitHub didn't answer)
+  //   { state: "running" | "unknown", ... } still going (unknown: GitHub didn't answer): 7
+  //                                         keeps the hold, 22 releases it (ciHold, watchdog.mjs)
   //   { state: "finished", repo, run, jobs } the run is done: reportHeld, then release
   // A failed run whose failed jobs are all known flaky is re-run here first, as the
   // report would, and counts as running again.
@@ -1136,8 +1139,9 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
   //    says so): the monitor is the live path that repair asks for, and the next one never
   //    comes. An ordinary run going is left to end first (not settled: looked at every tick).
   // A repair already queued is suppressed by the monitor before it starts, and the hold
-  // Paperclip may put behind it is 22's, kept until the run finishes and released with its
-  // report. Counted, and bounded, as the backstop is.
+  // Paperclip may put behind it is 22's, released with the backstop put back (or, with
+  // WATCHDOG_KEEP_HOLDS_FOR_CI, kept until the run finishes and released with its report).
+  // Counted, and bounded, as the backstop is.
   async function raiseFromTodo(issue, comments, agents, settle) {
     const assignee = issue.assigneeAgentId;
     const latest = comments.find((c) => c?.authorAgentId === assignee);

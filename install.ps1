@@ -263,8 +263,8 @@ function Install-PaperclipHelper {
     'GITHUB_OWNER_LOGIN', 'GITHUB_REPOS', 'ISSUE_PREFIXES', 'RELAY_LINK_PRS', 'RELAY_FIX_CONFLICTS', 'RELAY_MERGE_QUEUE', 'RELAY_REQUEUE_ON_INFRA_DROP', 'RELAY_DONE_WITHOUT_STAGES', 'RELAY_QUIET_NOTES', 'GITHUB_TOKEN', 'GITHUB_TOKEN_FILE', 'GITHUB_TOKEN_HOST_FILE',
     'RELAY_HOST', 'RELAY_PORT', 'RELAY_PATH',
     'WATCHDOG', 'WATCHDOG_INTERVAL_SEC', 'WATCHDOG_STALL_SEC', 'WATCHDOG_MAX_NUDGES', 'WATCHDOG_HEAL_FAILED_FINALIZE',
-    'WATCHDOG_RETRY_DEFERRED', 'WATCHDOG_RELEASE_HOLDS', 'WATCHDOG_CLEAR_DEAD_LINKS', 'WATCHDOG_ROUTE_QUESTIONS',
-    'WATCHDOG_CI_RUNS', 'WATCHDOG_CI_RERUN_JOBS', 'WATCHDOG_CI_RERUN_MAX', 'WATCHDOG_CI_BACKSTOP_MIN', 'WATCHDOG_DELIVER_ANSWERS', 'WATCHDOG_RETURN_ESCALATED_REVIEWS',
+    'WATCHDOG_RETRY_DEFERRED', 'WATCHDOG_RELEASE_HOLDS', 'WATCHDOG_KEEP_HOLDS_FOR_CI', 'WATCHDOG_CLEAR_DEAD_LINKS', 'WATCHDOG_ROUTE_QUESTIONS', 'WATCHDOG_PAUSED_ADDRESSEE_CARDS',
+    'WATCHDOG_CI_RUNS', 'WATCHDOG_CI_RERUN_JOBS', 'WATCHDOG_CI_RERUN_MAX', 'WATCHDOG_CI_BACKSTOP_MIN', 'WATCHDOG_DELIVER_ANSWERS', 'WATCHDOG_APPROVE_MERGED', 'WATCHDOG_RETURN_ESCALATED_REVIEWS',
     'WATCHDOG_CANCELLED_BLOCKERS', 'WATCHDOG_RESUME_SWEEP', 'WATCHDOG_RESUME_SWEEP_LIMIT', 'WATCHDOG_RESUME_SETTLE_MIN',
     'WATCHDOG_USAGE_LIMIT_PAUSE', 'WATCHDOG_LIMIT_RESUME_GRACE_MIN', 'WATCHDOG_LIMIT_TIME_ZONE', 'WATCHDOG_NOTIFY_ISSUE', 'WATCHDOG_STAGES_WIPE', 'WATCHDOG_REPORT_READY_TO_MERGE', 'WATCHDOG_WORKTREE_LINKS', 'WATCHDOG_SELF_WAKES', 'COST_SYNC', 'COST_SYNC_SINCE')
 
@@ -601,13 +601,16 @@ $network
   $s.WATCHDOG_HEAL_FAILED_FINALIZE = Pick 'WATCHDOG_HEAL_FAILED_FINALIZE' 'true'
   $s.WATCHDOG_RETRY_DEFERRED = Pick 'WATCHDOG_RETRY_DEFERRED' 'true'
   $s.WATCHDOG_RELEASE_HOLDS = Pick 'WATCHDOG_RELEASE_HOLDS' 'true'
+  $s.WATCHDOG_KEEP_HOLDS_FOR_CI = Pick 'WATCHDOG_KEEP_HOLDS_FOR_CI' 'false'
   $s.WATCHDOG_CLEAR_DEAD_LINKS = Pick 'WATCHDOG_CLEAR_DEAD_LINKS' 'true'
   $s.WATCHDOG_ROUTE_QUESTIONS = Pick 'WATCHDOG_ROUTE_QUESTIONS' 'true'
+  $s.WATCHDOG_PAUSED_ADDRESSEE_CARDS = Pick 'WATCHDOG_PAUSED_ADDRESSEE_CARDS' 'true'
   $s.WATCHDOG_CI_RUNS = Pick 'WATCHDOG_CI_RUNS' 'true'
   $s.WATCHDOG_CI_RERUN_JOBS = Pick 'WATCHDOG_CI_RERUN_JOBS' ''
   $s.WATCHDOG_CI_RERUN_MAX = Pick 'WATCHDOG_CI_RERUN_MAX' '2'
   $s.WATCHDOG_CI_BACKSTOP_MIN = Pick 'WATCHDOG_CI_BACKSTOP_MIN' '360'
   $s.WATCHDOG_DELIVER_ANSWERS = Pick 'WATCHDOG_DELIVER_ANSWERS' 'true'
+  $s.WATCHDOG_APPROVE_MERGED = Pick 'WATCHDOG_APPROVE_MERGED' 'true'
   $s.WATCHDOG_RETURN_ESCALATED_REVIEWS = Pick 'WATCHDOG_RETURN_ESCALATED_REVIEWS' 'false'
   $s.WATCHDOG_CANCELLED_BLOCKERS = Pick 'WATCHDOG_CANCELLED_BLOCKERS' 'true'
   $s.WATCHDOG_RESUME_SWEEP = Pick 'WATCHDOG_RESUME_SWEEP' 'true'
@@ -645,6 +648,11 @@ $network
     Say 'Paperclip never delivers a question card an agent addresses to a teammate who isn''t the issue''s'
     Say 'assignee: the card waits for good. `pch blocked` lists them either way.'
     $s.WATCHDOG_ROUTE_QUESTIONS = if (Confirm 'Give the teammate an issue that asks it to answer the card (closed once it''s answered)?' (Truthy $s.WATCHDOG_ROUTE_QUESTIONS)) { 'true' } else { 'false' }
+    if (Truthy $s.WATCHDOG_ROUTE_QUESTIONS) {
+      Say 'Paperclip refuses a card addressed to a paused agent, so the asker sends it to you instead'
+      Say '("Who can rule while <teammate> is paused?").'
+      $s.WATCHDOG_PAUSED_ADDRESSEE_CARDS = if (Confirm 'Once that teammate is running again, answer such a card for you: ask them directly?' (Truthy $s.WATCHDOG_PAUSED_ADDRESSEE_CARDS)) { 'true' } else { 'false' }
+    }
     Say 'An agent that waits on a CI run often stops, or its monitor gives up, before the run finishes.'
     Say 'This uses the GitHub token from the merge-conflict question above (it needs "Actions: Read"); without a token it stays off.'
     if (Confirm 'Tell the agent once the CI run it named has finished?' (Truthy $s.WATCHDOG_CI_RUNS)) {
@@ -656,6 +664,10 @@ $network
     }
     Say 'When you answer an agent''s card while its issue waits on your review, Paperclip wakes you, not the agent.'
     $s.WATCHDOG_DELIVER_ANSWERS = if (Confirm 'Return such an issue to the agent with your answer (your "changes requested")?' (Truthy $s.WATCHDOG_DELIVER_ANSWERS)) { 'true' } else { 'false' }
+    Say 'Your merge approves an issue once. One the merge sent back for the rest of its work, handed back'
+    Say 'to your approval stage after the merge, waits on you again. Only merges you made or queued count'
+    Say '(the relay remembers them; needs the GitHub token).'
+    $s.WATCHDOG_APPROVE_MERGED = if (Confirm 'Approve such an issue as your merge would have (only when its hand-off says nothing is left)?' (Truthy $s.WATCHDOG_APPROVE_MERGED)) { 'true' } else { 'false' }
     Say 'After 3 agent change requests in a row, Paperclip hands a review to you instead of back to the implementer.'
     $s.WATCHDOG_RETURN_ESCALATED_REVIEWS = if (Confirm "Return such reviews to the implementer (at most $($s.WATCHDOG_MAX_NUDGES) times per issue)?" (Truthy $s.WATCHDOG_RETURN_ESCALATED_REVIEWS)) { 'true' } else { 'false' }
     Say 'Paperclip never counts a cancelled blocker as resolved, so its dependants stay blocked.'

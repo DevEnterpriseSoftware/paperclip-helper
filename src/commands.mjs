@@ -1182,6 +1182,8 @@ export async function status(ctx, { clearProblems: clear = false } = {}) {
         counted(w.worktreeLinkNotes, "checkout with relative worktree links reported", "checkouts with relative worktree links reported"),
         counted(w.selfWakes, "agent waking itself reported", "agents waking themselves reported"),
         counted(w.stuckPauses, "unfinished pause reported", "unfinished pauses reported"),
+        counted(w.mergedApprovals, "issue approved after its PR merged", "issues approved after their PR merged"),
+        counted(w.pausedAddressees, "card for a paused teammate sent back to them", "cards for a paused teammate sent back to them"),
       ].filter(Boolean);
       out(`  Since start: ${done.length ? done.join(", ") : "nothing needed doing"}.`);
       if (w.stuck) out(`  ${yellow(`${plural(w.stuck, "issue")} stuck behind a deferred wake: see the log.`)}`);

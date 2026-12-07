@@ -240,3 +240,70 @@ test("a refused create is tried again; the record of an open routed issue outliv
   const kept = createStateStore(env.ctx.config.stateFile);
   assert.ok(kept.nudges.entries().some(([k, v]) => k.startsWith("question:") && v.relayId === env.db.created[0].id));
 });
+
+// ---------------------------------------------------------------- a card for the board because a teammate was paused
+
+// Gilfoyle was paused when Carla asked, so Paperclip refused her card to him and she
+// asked the board instead; he has been resumed since.
+function boardCardForPaused(env, { prompt, resumed = true, pausedNow = false, pausedAfter = false, typed = true, assignee = "carla" } = {}) {
+  const at = (min) => new Date(env.clock.now - min * 60_000).toISOString();
+  const carla = { id: uuid(), companyId: ids.company, name: "Carla", status: "idle" };
+  const gilfoyle = { id: uuid(), companyId: ids.company, name: "Gilfoyle", status: pausedNow ? "paused" : "idle" };
+  env.db.agents.push(carla, gilfoyle);
+  // Paused before the card was saved (two hours ago), or, with pausedAfter, only after it.
+  env.db.activity.push({ action: "agent.paused", entityType: "agent", entityId: gilfoyle.id, createdAt: at(pausedAfter ? 90 : 240) });
+  if (resumed) env.db.activity.push({ action: "agent.resumed", entityType: "agent", entityId: gilfoyle.id, createdAt: at(30) });
+  const issue = { id: uuid(), identifier: "ACM-480", companyId: ids.company, status: "in_progress", assigneeAgentId: assignee === "carla" ? carla.id : null, assigneeUserId: assignee === "carla" ? null : ids.user, updatedAt: at(120) };
+  env.db.issues.push(issue);
+  const card = {
+    id: uuid(), kind: "ask_user_questions", status: "pending", addresseeAgentId: null, addresseeUserId: null, createdByAgentId: carla.id, createdAt: at(120),
+    payload: { questions: [{ id: "ruling_owner", selectionMode: "single", required: true, ...(typed ? { allowOther: true, options: [{ id: "paperclip_text_answer", label: "Type an answer", freeText: true }] } : { options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] }),
+      prompt: prompt ?? "Who can rule on the plan while Gilfoyle is paused? Name someone available." }] },
+  };
+  env.db.interactions[issue.id] = [card];
+  return { carla, gilfoyle, issue, card };
+}
+
+test("pausedAddressee: a teammate named as paused in the card's question, not its asker", async () => {
+  const { pausedAddressee } = await import("../src/questions.mjs");
+  const agents = new Map([["c", { id: "c", name: "Carla" }], ["g", { id: "g", name: "Gilfoyle" }], ["d", { id: "d", name: "Dana" }]]);
+  const card = (prompt) => ({ createdByAgentId: "c", payload: { questions: [{ prompt }] } });
+  assert.equal(pausedAddressee(card("Who can rule while Gilfoyle is paused?"), agents)?.id, "g");
+  assert.equal(pausedAddressee(card("How do I get the ruling? Paperclip refuses my card to Gilfoyle because his agent is paused."), agents)?.id, "g");
+  assert.equal(pausedAddressee(card("Gilfoyle was paused for a restart. Who rules on the scope?"), agents)?.id, "g");
+  assert.equal(pausedAddressee(card("Which test failed? Gilfoyle asked. The queue paused for an hour."), agents), null, "not in the same sentence");
+  assert.equal(pausedAddressee(card("Carla is paused?"), agents), null, "the asker herself");
+  assert.equal(pausedAddressee(card("Who rules on this? Nobody is paused."), agents), null);
+  assert.equal(pausedAddressee(card("Gilfoyle or Dana is paused: who rules?"), agents), null, "two teammates: not clear which");
+  const more = new Map([...agents, ["r", { id: "r", name: "Release" }], ["e", { id: "e", name: "CEO" }]]);
+  assert.equal(pausedAddressee(card("Gilfoyle paused the migration halfway; should I finish it or roll it back?"), more), null, "something Gilfoyle paused");
+  assert.equal(pausedAddressee(card("The release is paused pending sign-off: ship it?"), more), null, "a word, not the agent's name");
+  assert.equal(pausedAddressee(card("Keep pausing deploys until the CEO decides?"), more), null);
+});
+
+test("a card asked of the board because the teammate was paused is answered once they are back: ask them directly", async (t) => {
+  const env = await watchdogEnv(t);
+  const { gilfoyle, card } = boardCardForPaused(env);
+  await env.watchdog.tick();
+  assert.equal(card.status, "answered");
+  const [answer] = card.result.answers;
+  assert.equal(answer.questionId, "ruling_owner");
+  assert.match(answer.otherText, /^Gilfoyle is running again: Gilfoyle was paused when you asked\. Ask Gilfoyle directly, with a card addressed to Gilfoyle\./);
+  assert.match(answer.otherText, /Paperclip Helper/);
+  assert.equal(env.db.created.length, 0, "not routed: the card is the board's");
+  assert.equal(env.watchdog.stats.pausedAddressees, 1);
+  assert.ok(env.logs.some((l) => l.msg === "watchdog: answered a card the board got because its teammate was paused" && l.teammate === gilfoyle.name));
+
+  env.later(5);
+  await env.watchdog.tick();
+  assert.equal(env.watchdog.stats.pausedAddressees, 1, "once");
+});
+
+test("left alone: the teammate still paused, never resumed since the card, not paused when the card was saved, a card that takes no typed answer, or the setting off", async (t) => {
+  for (const [opts, extra] of [[{ pausedNow: true }, {}], [{ resumed: false }, {}], [{ pausedAfter: true }, {}], [{ typed: false }, {}], [{}, { WATCHDOG_PAUSED_ADDRESSEE_CARDS: "false" }], [{}, { DRY_RUN: "true" }]]) {
+    const env = await watchdogEnv(t, extra);
+    const { card } = boardCardForPaused(env, opts);
+    await env.watchdog.tick();
+    assert.equal(card.status, "pending", JSON.stringify({ opts, extra }));
+  }
+});

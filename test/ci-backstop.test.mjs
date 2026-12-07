@@ -370,8 +370,62 @@ test("a hold keeps the backstop: never cleared from a held issue, while a blocke
 const wakesOf = (env, { carla, issue }) => (env.db.issueRuns[issue.id] ?? []).filter((r) => r.agentId === carla.id && r.status === "queued");
 const keptLines = (env) => env.logs.filter((l) => l.msg === "watchdog: a hold on an issue waiting on CI is kept until the run finishes");
 
-test("a hold behind the repair the backstop suppressed is kept while CI runs, and released with the run's report once it finishes: one wake", async (t) => {
+test("a hold behind a repair the backstop suppressed is released while CI runs: back in progress with the backstop, nothing posted, the report later", async (t) => {
   const env = await watchdogEnv(t);
+  env.db.simulateWakes = true;
+  env.db.dispositionGuard = true;
+  const w = waitingOnCi(env);
+  const { issue } = w;
+  await env.watchdog.tick();
+  const scheduled = issue.executionPolicy.monitor;
+  const runId = holdBehindSuppressedRepair(env, w);
+
+  // One stall window after the run ended, with CI still going: released.
+  env.later(4);
+  await env.watchdog.tick();
+  assert.equal((env.db.resolutions ?? []).length, 1, "released while the CI run goes");
+  assert.equal(env.db.resolutions[0].body.executionReconciliation.runId, runId);
+  assert.equal(env.db.resolutions[0].body.executionReconciliation.actionOutcome, "not_performed");
+  assert.equal(issue.executionBlocker, null);
+  assert.equal(issue.status, "in_progress", "back in progress, where the backstop is kept");
+  assert.equal(issue.executionPolicy.monitor.notes, scheduled.notes, "the backstop holds the wait again");
+  assert.equal(helperComments(env.db, issue).length, 0, "nothing posted: the run hasn't finished");
+  assert.equal(keptLines(env).length, 0, "not kept");
+  const note = env.logs.find((l) => l.msg === "watchdog: a note for the board" && /released it/.test(l.text));
+  assert.match(note.text, /The CI run the agent waits on \(30498202022\) is still going: the Helper reports it when it finishes\./);
+  assert.equal(note.ciRunning, true);
+  assert.equal(env.state.nudges.has(`unstarted-follow-up:${issue.id}:${runId}`), false, "no follow-up nudge: the backstop wakes it");
+
+  // CI finishes: the usual report, with the backstop kept until the agent's run starts.
+  env.later(4);
+  finish(env, w.run);
+  await env.watchdog.tick();
+  const [report, ...more] = helperComments(env.db, issue);
+  assert.equal(more.length, 0);
+  assert.match(report.body, /finished/);
+  assert.equal(env.db.resolutions.length, 1, "released once");
+});
+
+test("released while CI runs only when the backstop can go back: one Paperclip no longer schedules, or GitHub not answering, keeps the hold", async (t) => {
+  for (const variant of ["monitor not scheduled", "GitHub not answering"]) {
+    const env = await watchdogEnv(t);
+    const w = waitingOnCi(env);
+    const { issue } = w;
+    await env.watchdog.tick();
+    holdBehindSuppressedRepair(env, w);
+    if (variant === "monitor not scheduled") issue.executionState = { ...issue.executionState, monitor: { ...issue.executionState?.monitor, status: "triggered" } };
+    else env.gh.fail["GET run"] = 500;
+    env.later(4);
+    await env.watchdog.tick();
+    assert.equal((env.db.resolutions ?? []).length, 0, variant);
+    assert.equal(issue.status, "blocked", variant);
+    assert.equal(keptLines(env).length, 1, variant);
+    assert.equal(env.state.nudges.has(`unstarted-follow-up:${issue.id}:${issue.executionBlocker.runId}`), false, variant);
+  }
+});
+
+test("WATCHDOG_KEEP_HOLDS_FOR_CI: a hold behind the repair the backstop suppressed is kept while CI runs, and released with the run's report once it finishes: one wake", async (t) => {
+  const env = await watchdogEnv(t, { WATCHDOG_KEEP_HOLDS_FOR_CI: "true" });
   env.db.simulateWakes = true;
   env.db.dispositionGuard = true;
   const w = waitingOnCi(env);
@@ -430,8 +484,24 @@ test("a hold behind the repair the backstop suppressed is kept while CI runs, an
   assert.equal(env.db.resolutions.length, 1);
 });
 
-test("a held issue a comment reopened to todo still waits on CI: the record outlives the cleared monitor", async (t) => {
+test("a held issue a comment reopened to todo: released while CI runs, the backstop put back from the record", async (t) => {
   const env = await watchdogEnv(t);
+  const w = waitingOnCi(env);
+  const { issue } = w;
+  await env.watchdog.tick();
+  const scheduled = issue.executionPolicy.monitor;
+  holdBehindSuppressedRepair(env, w, { clear: true });
+  issue.status = "todo"; // a board comment's reopen; Paperclip cleared the monitor
+  env.later(4);
+  await env.watchdog.tick();
+  assert.equal(env.db.resolutions.length, 1);
+  assert.equal(issue.status, "in_progress");
+  assert.equal(issue.executionPolicy.monitor.notes, scheduled.notes, "set again from the watchdog's record");
+  assert.equal(helperComments(env.db, issue).length, 0);
+});
+
+test("WATCHDOG_KEEP_HOLDS_FOR_CI: a held issue a comment reopened to todo still waits on CI: the record outlives the cleared monitor", async (t) => {
+  const env = await watchdogEnv(t, { WATCHDOG_KEEP_HOLDS_FOR_CI: "true" });
   env.db.simulateWakes = true;
   const w = waitingOnCi(env);
   const { issue } = w;
@@ -497,7 +567,8 @@ test("a hold behind a repair suppressed at dispatch (7's: prepared, never invoke
 });
 
 test("the blockers-resolved nudge leaves an issue held for recovery, or waiting on CI, alone, and says why once", async (t) => {
-  const env = await watchdogEnv(t);
+  // The hold kept while CI runs, so the nudge sees it on every scan.
+  const env = await watchdogEnv(t, { WATCHDOG_KEEP_HOLDS_FOR_CI: "true" });
   env.db.simulateWakes = true;
   const w = waitingOnCi(env);
   const { issue } = w;
@@ -843,8 +914,21 @@ test("pch why: a self-wake loop comes first, even with a run going; a CI wait na
   assert.match(waiting.what, /The Helper's backstop monitor holds the wait \(next check 2026-10-30T15:00:00.000Z\)/);
 });
 
-test("pch why: a hold on an issue waiting on CI says the watchdog keeps it until the run finishes", () => {
+test("pch why: a hold on an issue waiting on CI says the watchdog releases it now, the backstop holding the wait", () => {
   const held = advise({
+    identifier: "ACM-192", issue: { status: "blocked", assigneeAgentId: "a", executionBlocker: { cause: "legacy_execution_requires_reconciliation" } },
+    assignee: { name: "Carla", status: "idle" },
+    unstartedHold: { ownerName: "Carla", runId: "1a2b3c4d-0000", errorCode: "issue_disposition_repair_superseded", problems: [] },
+    ciRun: "org/app#30498202022", ciBackstop: { nextCheckAt: "2026-10-30T15:00:00.000Z" },
+  });
+  assert.equal(held.watchdog, "auto");
+  assert.doesNotMatch(held.what, /keeps the hold until that run finishes/);
+  assert.match(held.autoNote, /while the CI run goes, the issue back in progress with the backstop \(WATCHDOG_RELEASE_HOLDS\)/);
+});
+
+test("pch why, WATCHDOG_KEEP_HOLDS_FOR_CI: a hold on an issue waiting on CI says the watchdog keeps it until the run finishes", () => {
+  const held = advise({
+    config: { watchdogKeepHoldsForCi: true },
     identifier: "ACM-192", issue: { status: "blocked", assigneeAgentId: "a", executionBlocker: { cause: "legacy_execution_requires_reconciliation" } },
     assignee: { name: "Carla", status: "idle" },
     unstartedHold: { ownerName: "Carla", runId: "1a2b3c4d-0000", errorCode: "issue_disposition_repair_superseded", problems: [] },

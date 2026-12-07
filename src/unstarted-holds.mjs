@@ -42,14 +42,15 @@
 // An agent waiting on CI under watchdog 11's backstop is the common case: the backstop
 // arriving a moment after the agent's run ended makes the disposition repair Paperclip
 // scheduled unnecessary, and Paperclip holds the issue behind the suppressed repair.
-// Releasing it then wakes the agent (Paperclip's continuation, the saved messages) with
-// nothing to do but say it is still waiting, and that run, ending a moment before the
-// backstop is back, is the next repair and the next hold. So while the CI run goes the
-// hold is kept (`ciHold`, from the watchdog: ci-runs.mjs heldWait), with one log line
-// saying so; once it has finished, its report is posted behind the hold and the release
-// delivers it: one wake, with the result. Without GitHub (no CI wait to read), the
-// release puts the issue back in progress with the backstop before any wake starts
-// (release.mjs heldBackstop), as before.
+// Such a run did nothing, so the hold is released while the CI run goes (`ciHold`, from
+// the watchdog: ci-runs.mjs heldWait), the issue put back in progress with the backstop
+// before any wake starts (release.mjs heldBackstop): Paperclip's continuation wakes the
+// agent once, and that run ends with the wait in place, so no repair follows it. The
+// backstop then reports the run as usual. A hold kept for the hours a CI run can take
+// (1.17.0 to 1.21.0) saved every message to the agent behind it and showed the issue as
+// needing recovery, and the board released it by hand. WATCHDOG_KEEP_HOLDS_FOR_CI keeps
+// it, with one log line saying so, as before. Once the run has finished, its report is
+// posted behind the hold and the release delivers it: one wake, with the result.
 //
 // Every release asks the loop breaker first (wake-guard.mjs, `wakeGuard`): an issue the
 // watchdog has woken twice in half an hour with nothing moving on it is left alone.
@@ -257,9 +258,13 @@ export function createUnstartedHoldCheck({ ctx, records, state, stats, dryRunSee
     // hand-on route the run that matters is the held run's agent's.
     const runner = handOn ? owner : assignee;
     if (!runner || asleep(runner)) return;
-    // The agent waits on CI under the backstop: kept while the run goes; once it has
-    // finished, the report waits behind the hold and the release delivers it.
-    const ci = route || handOn ? null : await ciHold(facts, "22", agents);
+    // The agent waits on CI under the backstop: released with the backstop put back while
+    // the run goes (kept with WATCHDOG_KEEP_HOLDS_FOR_CI); once it has finished, the
+    // report waits behind the hold and the release delivers it.
+    // Released while the run goes only with a backstop to put back: without one, the
+    // agent's wake would end with no wait in place, the next repair and the next hold.
+    const keepIf = () => !heldBackstop(facts, { recorded: records.get(record.ciBackstop(issue)), now: now() });
+    const ci = route || handOn ? null : await ciHold(facts, "22", agents, { keepIf });
     if (ci?.keep) return;
     if (config.dryRun) {
       if (!dryRunSeen.has(key)) {
@@ -343,7 +348,7 @@ export function createUnstartedHoldCheck({ ctx, records, state, stats, dryRunSee
         count: 0, at: now(), companyId, issueId: issue.id, holdAgentId: hold.agentId, targetId: target.id, kind: handOn.kind,
       });
       state.touch();
-    } else if (!delivered && !result.review && !result.backstop && !ci?.reported) {
+    } else if (!delivered && !result.review && !result.backstop && !ci?.reported && !ci?.running) {
       records.set(record.unstartedFollowUp(issue, hold.runId), { count: 0, at: now(), companyId, issueId: issue.id, assigneeId: assignee.id, errorCode: run.errorCode, ...(suppressed ? { suppressed: true } : {}) });
       state.touch();
     }
@@ -355,10 +360,13 @@ export function createUnstartedHoldCheck({ ctx, records, state, stats, dryRunSee
         `${result.backstop === "restored" ? ". The issue is back in progress with the Helper's CI backstop monitor, which the release cleared, so the agent's next run ends with its wait in place" : ""}` +
         `${result.backstop === "kept" ? ". The Helper's CI backstop monitor still holds the wait" : ""}` +
         `${ci?.reported ? `. It waited for the CI run the agent was waiting on (${ci.wait.run.id}) to finish, and posted its report behind the hold, so the release wakes the agent once, with the result` : ""}` +
-        `${ci?.finished && !ci.reported ? `. It waited for the CI run the agent was waiting on (${ci.wait.run.id}) to finish` : ""}. Status now ${result.status}.`,
+        `${ci?.finished && !ci.reported ? `. It waited for the CI run the agent was waiting on (${ci.wait.run.id}) to finish` : ""}` +
+        `${ci?.running ? `. The CI run the agent waits on (${ci.wait.run?.id ?? "unknown"}) is still going: the Helper reports it when it finishes` : ""}` +
+        `${ci?.running && !result.backstop ? ". The backstop couldn't be put back: if the issue is held again, the loop breaker stops it" : ""}. Status now ${result.status}.`,
       {
         ...logExtra, level: "info", released: true, delivered: result.delivered, status: result.status, review: Boolean(result.review), handOn: handOn?.kind ?? null,
         ...(result.backstop ? { backstop: result.backstop } : {}), ...(ci?.finished ? { ciRun: ci.wait.run.id, ciReport: ci.reported } : {}),
+        ...(ci?.running ? { ciRun: ci.wait.run?.id ?? null, ciRunning: true } : {}),
       },
     );
     if (!ci?.reported) await wakeGuard.woke(issue, "release (22)");
