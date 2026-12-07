@@ -31,6 +31,7 @@
 import { CLOSED_STATUSES, prLabel, RELAYED_SIGNATURE, signed } from "./util.mjs";
 import { findIdentifiers } from "./identifiers.mjs";
 import { noteToBoard } from "./board-note.mjs";
+import { blockedNote } from "./decisions.mjs";
 import { setupFailureRunner } from "./ci-runs.mjs";
 
 export const QUEUE_BOT = "github-merge-queue[bot]";
@@ -198,6 +199,18 @@ export function createMergeQueueHandler({ ctx, state, github, decisions, sweepCo
     return result;
   }
 
+  // A failed check on a PR whose issue has an open blocker: Paperclip won't move the issue
+  // to in progress, so nothing goes to it, and the board is told once.
+  async function heldByBlockers(key, out, pr, drop, issue, result) {
+    const held = { ...out, identifier: result.identifier, action: config.dryRun ? "board note (dry run)" : "board note", reason: `blocked by ${result.blockers?.join(", ") || "an unresolved blocker"}` };
+    if (config.dryRun) return held;
+    records.set(key, { at: ctx.now(), kind: drop.kind, issue: result.identifier });
+    state.touch();
+    const text = `${prLabel(pr)} was dropped from the merge queue for a failed check, but ${result.identifier} can't be sent back to its agent: ${blockedNote(result)} Send it back once nothing blocks it (\`pch changes ${result.identifier} "…"\`).\n\n${drop.run?.html_url ?? pr.html_url}`;
+    await noteToBoard({ api, config, log }, issue.companyId, text, { source: "relay", signature: RELAYED_SIGNATURE, pr: pr.number });
+    return held;
+  }
+
   async function handle(repo, payload) {
     const number = payload.pull_request?.number;
     const why = dropReason(payload.reason);
@@ -239,6 +252,7 @@ export function createMergeQueueHandler({ ctx, state, github, decisions, sweepCo
       const annotation = await firstAnnotation(repo, drop.jobs);
       const result = await decisions.decide({ pr, identifiers, kind: "changes", comment: failureBrief(pr, drop, annotation), target, automatic: true });
       if (result.code === "not-owner") return unowned(key, out, pr, drop, target.companyId, result.reason);
+      if (result.code === "blocked") return heldByBlockers(key, out, pr, drop, issue, result);
       record(result);
       if (config.dryRun) return { ...out, ...result };
       stats.sentBack += 1;

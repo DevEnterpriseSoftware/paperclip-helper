@@ -60,7 +60,9 @@ async function env(t, extra = {}) {
 }
 
 // Issue A: approved by its reviewers, at the board's approval stage, its own PR #283 in
-// the merge queue. It blocks B and C, so it is related to both.
+// the merge queue. It blocks B and C, so it is related to both. Where B's review waits on
+// the board too, A is B's subtask instead: Paperclip won't send B back to its agent while
+// A, still in review, blocks it.
 function approvedAndQueued(e) {
   const A = e.add("ACM-1", { status: "in_review", executionState: waitingOnMe() });
   e.db.workProducts[A.id] = [workProduct(283)];
@@ -79,7 +81,8 @@ test("titleIdentifier reads only the identifier that starts the title", () => {
 test("two issues in review: the conflict notice goes to the PR's owner, not to the related one in the merge queue", async (t) => {
   const e = await env(t);
   const A = approvedAndQueued(e);
-  const B = e.add("ACM-2", { status: "in_review", executionState: waitingOnMe(), blockedBy: [{ id: A.id }] });
+  const B = e.add("ACM-2", { status: "in_review", executionState: waitingOnMe() });
+  A.parentId = B.id;
   e.workspace(B, "ACM-2-slug");
   e.gh.pulls[REPO].push(pull(285, { title: "ACM-2: the change", head: { ref: "ACM-2-slug", sha: "s285" }, mergeable: false }));
 
@@ -258,7 +261,8 @@ test("the guard: an automatic change request never reaches an issue at the board
 test("a failed merge-queue check is sent back to the PR's owner, not to a related issue waiting on the board", async (t) => {
   const e = await env(t, { RELAY_MERGE_QUEUE: "true" });
   const A = approvedAndQueued(e);
-  const B = e.add("ACM-2", { status: "in_review", executionState: waitingOnMe(), blockedBy: [{ id: A.id }] });
+  const B = e.add("ACM-2", { status: "in_review", executionState: waitingOnMe() });
+  A.parentId = B.id;
   const pr = pull(285, { title: "ACM-2: the change", head: { ref: "ACM-2-slug", sha: "s285" }, mergeable_state: "blocked" });
   e.gh.pulls[REPO].push(pr);
   const run = {

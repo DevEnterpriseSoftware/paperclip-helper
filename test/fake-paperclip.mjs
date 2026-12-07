@@ -183,6 +183,13 @@ export async function startFake({ db = emptyDb(), allowedHosts = null } = {}) {
     const source = db.heartbeatRuns.find((r) => r.id === hold.runId);
     return source?.errorCode !== "agent_paused" && issue.executionState?.status !== "pending";
   };
+  // An issue's blockers as Paperclip shows them: identifier and status from the blocker
+  // itself where the fake has it, else as the test listed them.
+  const blockerRows = (issue) =>
+    (issue.blockedBy ?? []).map((b) => {
+      const row = db.issues.find((i) => i.id === b.id);
+      return row ? { ...b, identifier: b.identifier ?? row.identifier, status: b.status ?? row.status } : b;
+    });
   const issueByRef = (ref) => db.issues.find((i) => i.id === ref || i.identifier?.toUpperCase() === String(ref).toUpperCase());
   const actor = (req) => {
     const auth = req.headers.authorization ?? "";
@@ -470,14 +477,27 @@ export async function startFake({ db = emptyDb(), allowedHosts = null } = {}) {
       if (!issue) return send(404, { error: "Issue not found" });
       const rest = m[2] ?? "";
       if (rest === "" && req.method === "GET") {
+        // Like Paperclip, each blocker carries its identifier and status. `db.hideBlockers`
+        // answers without them, as an issue read before a blocker was linked.
+        const shown = db.hideBlockers ? { ...issue, blockedBy: [] } : issue.blockedBy ? { ...issue, blockedBy: blockerRows(issue) } : issue;
         // Like Paperclip (routes/issues.ts): the issue carries a compact copy of its workspace.
         // null when the issue has no workspace or its row is gone; read without a privacy check.
-        if (db.noInlineWorkspace) return send(200, issue);
+        if (db.noInlineWorkspace) return send(200, shown);
         const ws = issue.executionWorkspaceId ? db.executionWorkspaces.find((w) => w.id === issue.executionWorkspaceId) : null;
-        return send(200, { ...issue, currentExecutionWorkspace: ws ? { ...ws } : null });
+        return send(200, { ...shown, currentExecutionWorkspace: ws ? { ...ws } : null });
       }
       if (rest === "" && req.method === "PATCH") {
         if (body.comment && issue.paused) return send(409, { error: "Task is paused. Resume it before sending a message." });
+        // Like Paperclip's issue update (services/issues.ts): no move to in progress while a
+        // blocker isn't done (a cancelled one stays unresolved), a change request at a review
+        // stage included. The refusal names each blocker (listUnresolvedBlockerDetails).
+        if (body.status === "in_progress" && !body.blockedByIssueIds) {
+          const open = blockerRows(issue).filter((b) => b.status !== "done");
+          if (open.length) {
+            const unresolvedBlockers = open.map((b) => ({ issueId: b.id, identifier: b.identifier ?? null, title: null, reason: "not_done" }));
+            return send(422, { error: "Issue is blocked by unresolved blockers", details: { unresolvedBlockerIssueIds: open.map((b) => b.id), unresolvedBlockers } });
+          }
+        }
         db.patches.push({ issueId: issue.id, identifier: issue.identifier, body });
         const before = issue.status;
         let workflowAssigned = false;

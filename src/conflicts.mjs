@@ -20,10 +20,17 @@
 // done or cancelled are skipped. With no single owner, nothing goes to any issue:
 // the board is told once per head commit. The owner is looked up again for every
 // notice. A PR that merges cleanly again starts its count from zero.
+//
+// An owner with an open blocker can't be sent back: Paperclip refuses to move an issue
+// to in progress while any blocker isn't done, and a change request is that move. The
+// board is told once per head commit and set of blockers (one newly cancelled counts:
+// Paperclip never resolves it, so it has to be removed), no attempt is counted, and
+// the PR is looked at again on every sweep, so it goes back as soon as they are done.
 
 import { CLOSED_STATUSES, prLabel, RELAYED_SIGNATURE, signed } from "./util.mjs";
 import { findIdentifiers } from "./identifiers.mjs";
 import { noteToBoard } from "./board-note.mjs";
+import { blockedNote } from "./decisions.mjs";
 
 // GitHub works out `mergeable` in the background: null means "ask again".
 const MERGEABLE_TRIES = 5;
@@ -112,6 +119,29 @@ export function createConflictSweep({ ctx, state, github, decisions, sleep }) {
     return out;
   }
 
+  // The owner has an open blocker, so Paperclip won't return it to its agent. Nothing
+  // goes to the issue and no attempt is counted; the board is told once per head commit
+  // and set of blockers. The record keeps the head, so a later sweep looks again and
+  // sends the PR back once the blockers are done.
+  async function blocked(repo, pr, rec, target, result) {
+    const blockers = [...(result.blockers ?? [])].map(String).sort();
+    // A blocker cancelled since is news: it never resolves by itself, so the board is told again.
+    const cancelled = new Set(result.cancelled ?? []);
+    const key = blockers.map((b) => (cancelled.has(b) ? `${b}:cancelled` : b)).join(",") || "?";
+    const head = pr.head?.sha ?? null;
+    const out = { pr: pr.number, identifier: result.identifier, action: "held", reason: `blocked by ${blockers.join(", ") || "an unresolved blocker"}` };
+    const known = rec?.blocked === key && rec.head === head;
+    if (config.dryRun) return { ...out, action: "held (dry run)" };
+    if (known) return { ...out, action: "skip", reason: `${out.reason}; the board was told` };
+    records.set(`${repo}#${pr.number}`, { ...rec, head, blocked: key, unowned: false, gaveUp: false, at: ctx.now() });
+    state.touch();
+    const text = `${prLabel(pr)} conflicts with \`${pr.base?.ref ?? "its base branch"}\`, but ${result.identifier} can't be sent back to its agent yet: ${blockedNote(result)} It is sent back by itself once nothing blocks it.\n\n${pr.html_url}`;
+    const companyId = target.companyId ?? target.issue?.companyId ?? null;
+    if (companyId) await noteToBoard({ api, config, log }, companyId, text, { source: "relay", signature: RELAYED_SIGNATURE, repo, pr: pr.number });
+    else log.warn("relay: a note for the board", { text, repo, pr: pr.number });
+    return out;
+  }
+
   async function checkPull(repo, listed, after) {
     const number = listed.number;
     const key = `${repo}#${number}`;
@@ -127,7 +157,7 @@ export function createConflictSweep({ ctx, state, github, decisions, sleep }) {
     const rec = records.get(key);
     if (pr.mergeable) {
       // Resolved: the next conflict is a new one, but not on a commit already sent back.
-      if (rec?.head || rec?.gaveUp || rec?.unowned) {
+      if (rec?.head || rec?.gaveUp || rec?.unowned || rec?.blocked) {
         if (rec.sent?.length) records.set(key, { sent: rec.sent, at: ctx.now() });
         else records.delete(key);
         state.touch();
@@ -137,7 +167,8 @@ export function createConflictSweep({ ctx, state, github, decisions, sleep }) {
 
     const head = pr.head?.sha ?? null;
     const notice = noticeKey(pr);
-    if (rec && rec.head === head) {
+    // Held by its issue's blockers: looked at again below, so it goes once they are done.
+    if (rec && rec.head === head && !rec.blocked) {
       if (rec.unowned) return skip("no issue owns it; the board was told");
       return skip(rec.gaveUp ? "left to you after the attempts ran out" : "already sent back, waiting for a push");
     }
@@ -171,6 +202,7 @@ export function createConflictSweep({ ctx, state, github, decisions, sleep }) {
 
     const result = await decisions.decide({ pr, identifiers, kind: "changes", comment: brief(pr, after), target, automatic: true });
     if (result.code === "not-owner") return unowned(repo, pr, rec, target.companyId, result.reason);
+    if (result.code === "blocked") return blocked(repo, pr, rec, target, result);
     const out = { pr: number, attempt: attempts + 1, identifier: result.identifier, action: result.action };
     if (result.reason) out.reason = result.reason;
     if (config.dryRun) return out;

@@ -22,6 +22,9 @@
 //                   text went in as a comment, and nothing was decided
 //   "not-owner"     an automatic notice for an issue that doesn't own the PR:
 //                   nothing was written
+//   "blocked"       an automatic change request for an issue with an open blocker
+//                   (`blockers`), which Paperclip won't move to in progress: nothing
+//                   was written
 // decisionNote() turns that into the note the relay leaves on the PR.
 
 import { approvalWaitingOn, DECISION_STATUS, prLabel, RELAYED_SIGNATURE, signed, ts } from "./util.mjs";
@@ -84,6 +87,41 @@ export function blockedForOtherReasons(issue) {
   if (open.length) return `it is blocked by ${open.map((b) => b.identifier ?? b.id).join(", ")}`;
   if (!(Array.isArray(issue?.executionPolicy?.stages) && issue.executionPolicy.stages.length)) return "it has no review stages to go back to: move it on yourself";
   return null;
+}
+
+// The issue's blockers that aren't done, by identifier (else id), and those of them that
+// were cancelled. Paperclip refuses to move an issue with any of them to in progress (422
+// "Issue is blocked by unresolved blockers"), and a change request at an approval stage is
+// that move. Only done resolves a blocker: a cancelled one stays unresolved until it is
+// removed. A blocker listed without its status counts as open: Paperclip's own issue
+// answers carry it.
+export function openBlockers(issue) {
+  const open = (Array.isArray(issue?.blockedBy) ? issue.blockedBy : []).filter((b) => b?.status !== "done");
+  const label = (b) => b?.identifier ?? b?.id;
+  return { blockers: open.map(label), cancelled: open.filter((b) => b?.status === "cancelled").map(label) };
+}
+
+// What the board is told when an automatic change request is held by the issue's blockers
+// (decide's "blocked" result): which hold it, that it goes back by itself once they are
+// done, and how to clear one that never will be (cancelled) or no longer applies.
+export function blockedNote(result) {
+  const id = result.identifier;
+  const blockers = result.blockers?.length ? result.blockers.join(", ") : "an issue that isn't done";
+  const cancelled = result.cancelled ?? [];
+  const clear = cancelled.length
+    ? ` ${cancelled.join(", ")} ${cancelled.length === 1 ? "was" : "were"} cancelled, which Paperclip never counts as resolved: remove ${cancelled.length === 1 ? "it" : "them"} from ${id}.`
+    : ` If a blocker no longer applies, remove it from ${id}.`;
+  return `it is blocked by ${blockers}, and Paperclip won't move it to in progress until every blocker is done.${clear}`;
+}
+
+// Paperclip's refusal of a move to in progress over open blockers: the blockers it named,
+// or null for any other error. Its 422 lists them in details.unresolvedBlockers.
+export function refusedForBlockers(err) {
+  if (err?.status !== 422 || !/blocked by unresolved blockers/i.test(err.message ?? "")) return null;
+  const details = err.body && typeof err.body === "object" ? err.body.details : null;
+  const named = (Array.isArray(details?.unresolvedBlockers) ? details.unresolvedBlockers : []).map((b) => b?.identifier ?? b?.issueId ?? b?.id).filter(Boolean);
+  const ids = Array.isArray(details?.unresolvedBlockerIssueIds) ? details.unresolvedBlockerIssueIds : [];
+  return named.length ? named : ids;
 }
 
 // Back to the approval stage: in review, with `comment` when given (no comment wakes
@@ -682,10 +720,29 @@ export function createDecisions(ctx) {
     }
 
     const status = DECISION_STATUS[kind];
+    // An automatic change request can't reach an issue with an open blocker: Paperclip
+    // refuses its move to in progress until every blocker is done. Nothing is written;
+    // the caller tells the board and tries again once the blockers are done.
+    const blockedResult = (blockers, cancelled = []) => ({
+      identifier, action: "none", code: "blocked", blockers, cancelled,
+      reason: `${identifier} is blocked by ${blockers.length ? blockers.join(", ") : "an unresolved blocker"}, so Paperclip won't return it to its agent`,
+      status: issue.status, stageType,
+    });
+    if (automatic && kind === "changes") {
+      const open = openBlockers(issue);
+      if (open.blockers.length) return blockedResult(open.blockers, open.cancelled);
+    }
     if (config.dryRun) return { identifier, action: `${kind} (dry run)`, status };
     const path = `/api/issues/${encodeURIComponent(identifier)}`;
     // The decision and its comment must travel in the same PATCH.
-    await api.request("PATCH", path, { status, comment: signed(`${comment}${note}`, RELAYED_SIGNATURE) });
+    try {
+      await api.request("PATCH", path, { status, comment: signed(`${comment}${note}`, RELAYED_SIGNATURE) });
+    } catch (err) {
+      // A blocker linked since the issue was read: the same answer as above.
+      const blockers = automatic && kind === "changes" ? refusedForBlockers(err) : null;
+      if (blockers) return blockedResult(blockers);
+      throw err;
+    }
 
     // Approving a stage that isn't the last one only moves the issue to the next
     // stage. When that stage is yours too (an escalated review followed by your

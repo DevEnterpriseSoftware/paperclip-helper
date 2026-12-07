@@ -59,6 +59,10 @@ export function createPaperclip({ config, readToken = () => "", log, fetchImpl =
     let detail = data && typeof data === "object" && data.error ? String(data.error) : String(text ?? "").slice(0, 300);
     const issues = validationIssues(data);
     if (issues.length) detail += ` (${describeIssues(issues)})`;
+    // A move refused over open blockers names them in its details: say which.
+    const blockers = data && typeof data === "object" && Array.isArray(data.details?.unresolvedBlockers) ? data.details.unresolvedBlockers : [];
+    const named = blockers.map((b) => b?.identifier ?? b?.issueId ?? b?.id).filter(Boolean);
+    if (named.length) detail += ` (${named.join(", ")})`;
     if (status === 403 && /hostname is not allowed|Missing Host header/i.test(detail)) {
       return new PaperclipError(
         `Paperclip refused the hostname "${hostname}" (its private-hostname guard, HTTP 403). ` +

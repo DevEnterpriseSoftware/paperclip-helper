@@ -111,12 +111,13 @@ For each PR that GitHub says conflicts, it does what you would do with `/changes
 **What stops it from looping or wasting runs:**
 
 - **Once per push.** One notice per PR, head commit and conflict state. A PR is not sent back again until its branch gets a new commit, even if GitHub calls it mergeable for a while in between.
+- **Not while the owner is blocked.** Paperclip won't move an issue to in progress while one of its blockers ("Blocked by") isn't done, and a change request at your approval stage is that move: it answers `422 Issue is blocked by unresolved blockers`. A cancelled blocker counts as unresolved until it is removed. So when the owner has an open blocker, nothing goes to it and no attempt is counted. The board is told once per push and set of blockers (the log, and `WATCHDOG_NOTIFY_ISSUE`): *"PR #285 conflicts with `main`, but ACM-12 can't be sent back to its agent yet: it is blocked by ACM-9, and Paperclip won't move it to in progress until every blocker is done. If a blocker no longer applies, remove it from ACM-12. It is sent back by itself once nothing blocks it."* A cancelled blocker is named as one to remove, and a blocker cancelled later is told again. Every later look checks the blockers again, and the PR goes back as soon as nothing blocks it. A blocker linked between the relay's read and its write gets the same answer from Paperclip's refusal. Up to 1.22.0 the relay tried the change request on every look and logged `relay: conflict check failed … 422: Issue is blocked by unresolved blockers` each time. An owner whose review isn't waiting on you still gets the comment: that moves nothing.
 - **Only to the owner.** Before writing, the relay checks once more that the issue owns the PR by one of the three tests above. At the board's approval stage its change request moves the issue back to its implementer, so a notice on the wrong issue would send approved work back; it is stopped, and the board is told instead (`relay: an automatic notice was stopped` in the log).
 - **A cap.** After `RELAY_CONFLICT_MAX_ATTEMPTS` (2) pushes that still conflict, it stops and says on the PR that it needs you. A PR that merges cleanly again starts from zero.
 - **Skipped:** drafts, PRs that name no Paperclip issue, and PRs whose issue is done or cancelled.
-- **`DRY_RUN=true`** logs what it would send back and touches nothing.
+- **`DRY_RUN=true`** logs what it would send back (or hold for a blocker) and touches nothing.
 
-Every look is one log line, `relay: conflict sweep`, listing each PR it acted on or left alone and why. `pch status` shows how many were sent back and when it last looked.
+Every look is one log line, `relay: conflict sweep`, listing each PR it acted on or left alone and why (`held`, with the blockers, for an owner Paperclip won't send back yet). `pch status` shows how many were sent back and when it last looked.
 
 **Good to know:**
 
@@ -132,7 +133,7 @@ With `RELAY_MERGE_QUEUE` on (the default) and a GitHub token with **Actions: Rea
 
 | Reason | What it finds | What it does |
 |---|---|---|
-| `CI_FAILURE` | A job failed (a test, a check that only fails on the combined change), or timed out. | Sends the PR back [like a conflict](#prs-with-merge-conflicts), to the issue that owns it (or tells the board when none does), with the run, the failed jobs and the first failure annotation (that needs **Checks: Read**; without it the brief has none), and a note on the PR (`RELAY_CONFLICT_PR_COMMENT`). |
+| `CI_FAILURE` | A job failed (a test, a check that only fails on the combined change), or timed out. | Sends the PR back [like a conflict](#prs-with-merge-conflicts), to the issue that owns it (or tells the board when none does), with the run, the failed jobs and the first failure annotation (that needs **Checks: Read**; without it the brief has none), and a note on the PR (`RELAY_CONFLICT_PR_COMMENT`). An owner with an open blocker [can't be sent back](#prs-with-merge-conflicts): the board is told once, with the blockers, to send it back once nothing blocks it. |
 | `CI_FAILURE` | Every failed job failed setting up its runner, before checkout (GitHub's "Set up runner" or "Set up job" step: a self-hosted runner's job-started hook, say). None of the PR's code ran. | Tells the board the runner is at fault: fix it, then queue the PR again. Never sent back, and never queued again by the relay: it would fail the same way. |
 | `CI_FAILURE` | Only a cancelled job (a runner restarted mid-run). | Tells the board the PR isn't at fault: queue it again. |
 | `CI_FAILURE` | No failed or cancelled job to show. | Tells the board it couldn't tell why, rather than guess. |
