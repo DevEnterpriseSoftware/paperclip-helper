@@ -66,7 +66,7 @@ Every setting lives in `.env` in the install directory; [`.env.example`](../.env
 | Setting | Default | Meaning |
 |---|---|---|
 | `PAPERCLIP_API` | `http://127.0.0.1:3100` | Paperclip's API, as reached from the helper's container (see [Networking](#networking)). |
-| `PAPERCLIP_PUBLIC_URL` | none | The address you open Paperclip at. Used only for the approval link `pch login` prints. |
+| `PAPERCLIP_PUBLIC_URL` | none | The address you open Paperclip at. Used for the approval link `pch login` prints, and for run pages in the watchdog's notes (else `PAPERCLIP_API`). |
 | `KEY_EXPIRES_DAYS` | `365` | How long the board key `pch login` creates lasts. |
 | `DRY_RUN` | `false` | `true` makes every component log what it would do and change nothing. |
 | `LOG_LEVEL` | `info` | `debug` shows more. |

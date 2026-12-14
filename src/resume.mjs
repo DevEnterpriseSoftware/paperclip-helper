@@ -5,7 +5,9 @@
 // invoke and gives up on it: the issue goes to `blocked`, with no blocker linked,
 // and a system comment ("Paperclip cannot safely continue automatic recovery
 // because the original assignee is not invokable…") whose metadata has a
-// "Recovery" section, "Recovery owner: Board decision required". Resuming the
+// "Recovery" section, "Recovery owner: Board decision required" ("Waiting for you" from
+// Paperclip 2026.1202.0, which words the notice "Carla can't run right now, so
+// Paperclip stopped this task instead of retrying it…"). Resuming the
 // agent restarts none of them. An issue in review whose pending stage waits on the
 // paused agent gets the same treatment from the review-participant recovery: blocked,
 // with "Paperclip cannot continue the pending execution-review participant because
@@ -23,6 +25,7 @@
 
 import { listIssues } from "./paperclip.mjs";
 import { ACTIVE_RUN, activeOn, agentMention, asleep, pausedRefusal, ts, WATCHDOG_SIGNATURE } from "./util.mjs";
+import { quote } from "./board-held.mjs";
 
 // Statuses an issue can be restored to. Anything else Paperclip recorded as the
 // previous status (it records only these three today) restores to todo.
@@ -34,11 +37,25 @@ const SETTLED_BLOCKER = new Set(["done", "cancelled"]);
 // Paperclip clamps maxConcurrentRuns to 1–50 (normalizeMaxConcurrentRuns).
 const MAX_CONCURRENT_RUNS_LIMIT = 50;
 
-const NOT_INVOKABLE = /original assignee is not invokable/i;
-// buildExecutionReviewParticipantUnavailableNoticeSeed (services/recovery/stranded-notice.ts).
-// Its sibling, "Paperclip retried the pending execution-review participant once, but…",
-// is a reviewer that ran and failed, not a pause, and never matches.
-const PARTICIPANT_NOT_INVOKABLE = /pending\s+execution-review\s+participant\s+because\s+the\s+participant\s+is\s+not\s+invokable/i;
+// The assignee's notice: up to 2026.1117.0 "…because the original assignee is not
+// invokable…"; from 2026.1202.0 "Carla can't run right now, so Paperclip stopped this
+// task instead of retrying it…" (services/recovery/service.ts).
+const NOT_INVOKABLE = /original assignee is not invokable|can[’']t run right now, so Paperclip stopped this task/i;
+// buildExecutionReviewParticipantUnavailableNoticeSeed (services/recovery/stranded-notice.ts):
+// up to 2026.1117.0 "…the pending execution-review participant because the participant
+// is not invokable…"; from 2026.1202.0 "The reviewer for this task cannot take work right
+// now, so the review could not continue…". Its sibling, "Paperclip retried the pending
+// execution-review participant once, but…" ("The reviewer for this task did not finish the
+// review, even after Paperclip asked again…" from 2026.1202.0), is a reviewer that ran and
+// failed, not a pause, and never matches.
+const PARTICIPANT_NOT_INVOKABLE = new RegExp(
+  "pending\\s+execution-review\\s+participant\\s+because\\s+the\\s+participant\\s+is\\s+not\\s+invokable" +
+    "|reviewer\\s+for\\s+this\\s+task\\s+cannot\\s+take\\s+work\\s+right\\s+now",
+  "i",
+);
+// The Recovery section's owner row when the board decides: "Board decision required" up to
+// 2026.1117.0, "Waiting for you" from 2026.1202.0. An agent named there owns it instead.
+const BOARD_OWNER = new Set(["Board decision required", "Waiting for you"]);
 export const PARTICIPANT_RECOVERY_CAUSE = "execution_review_participant_recovery";
 
 const rowValue = (section, label) => {
@@ -67,7 +84,7 @@ export function recoveryNotice(comment) {
   const meta = comment.metadata;
   if (meta && Array.isArray(meta.sections)) {
     const section = meta.sections.find((s) => s?.title === "Recovery");
-    if (!section || rowValue(section, "Recovery owner") !== "Board decision required") return null;
+    if (!section || !BOARD_OWNER.has(rowValue(section, "Recovery owner"))) return null;
     if (meta.recoveryResponsibility === "user") return null;
     const evidence = meta.sections.find((s) => s?.title === "Run evidence");
     return {
@@ -487,6 +504,16 @@ export function createResumeSweep({ ctx, records, state, stats, dryRunSeen, reco
     return { latest, target: restoreStatus(full, action) };
   }
 
+  // The agent's own newest comment on the issue, quoted, or null.
+  async function lastCommentOf(issueId, agentId) {
+    const comments = await api.request("GET", `/api/issues/${issueId}/comments?order=desc&limit=50`).catch(() => null);
+    const mine = Array.isArray(comments) ? comments.find((c) => c?.authorAgentId === agentId && String(c.body ?? "").trim()) : null;
+    if (!mine) return null;
+    // Mentions lose their links in the quote: a board comment that mentions someone may notify them.
+    const body = String(mine.body).replace(/\[(@[^\]]+)\]\((?:agent|user):\/\/[^)]*\)/g, "$1");
+    return { at: new Date(ts(mine.createdAt) || now()).toISOString().slice(0, 16).replace("T", " "), quoted: quote(body) };
+  }
+
   // "restored" (or, in a dry run, would have been), "postponed" (try again next
   // tick), or false (refused: left to you).
   async function restoreIssue(row, agent, { latest, target, participant = false }) {
@@ -498,10 +525,13 @@ export function createResumeSweep({ ctx, records, state, stats, dryRunSeen, reco
       log("watchdog: would restore an issue blocked while its agent was paused (dry run)", extra);
       return "restored";
     }
+    // Where it left off: its own last comment on the issue, when it has one.
+    const last = participant ? null : await lastCommentOf(row.id, agent.id);
     const comment = participant
       ? `${agentMention(agent)} was resumed: back to review, so the pending review stage goes on (the recovery block came from the pause).` +
         `\n\n${WATCHDOG_SIGNATURE}`
       : `${agentMention(agent)} was resumed: retrying the original owner (the recovery block came from the pause).` +
+        (last ? ` Pick up from your last comment here (${last.at} UTC):\n\n${last.quoted}` : "") +
         `\n\n${WATCHDOG_SIGNATURE}`;
     try {
       // Status and comment in one request: a board user's comment wakes the assignee,

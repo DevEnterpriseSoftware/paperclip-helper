@@ -235,7 +235,9 @@ export async function startFake({ db = emptyDb(), allowedHosts = null } = {}) {
     // Like Paperclip, the version and commit are only told to an authenticated caller.
     if (p === "/api/health") {
       const build = who && !who.invalid ? db.build ?? {} : {};
-      return send(200, { status: "ok", deploymentMode: "authenticated", deploymentExposure: "private", ...build });
+      // db.serverInfo ({ processStartedAt, git }): Paperclip's process, also only for an authenticated caller.
+      const info = who && !who.invalid && db.serverInfo ? { serverInfo: db.serverInfo } : {};
+      return send(200, { status: "ok", deploymentMode: "authenticated", deploymentExposure: "private", ...build, ...info });
     }
     if (p === "/api/cli-auth/challenges" && req.method === "POST") {
       const id = uuid();
@@ -304,7 +306,9 @@ export async function startFake({ db = emptyDb(), allowedHosts = null } = {}) {
     }
     if ((m = p.match(/^\/api\/companies\/([^/]+)\/agents$/))) {
       // Like Paperclip (services/agents.ts list): terminated agents are left out.
-      return send(200, db.agents.filter((a) => a.companyId === m[1] && a.status !== "terminated"));
+      // db.agentListLag (id → fields): the list showing an agent as it was a moment ago,
+      // while GET /api/agents/:id has it as it is (seen after a pause on 2026.1207.0).
+      return send(200, db.agents.filter((a) => a.companyId === m[1] && a.status !== "terminated").map((a) => ({ ...a, ...(db.agentListLag?.[a.id] ?? {}) })));
     }
     if ((m = p.match(/^\/api\/companies\/([^/]+)\/issues$/)) && req.method === "GET") {
       let list = db.issues.filter((i) => i.companyId === m[1]);

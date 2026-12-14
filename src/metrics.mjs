@@ -39,6 +39,7 @@ export const COUNTERS = [
   { key: "releases", label: "holds released", minutes: 15, from: (s) => s.watchdog?.releases },
   { key: "unstartedHolds", label: "of them, behind a run that never started", from: (s) => s.watchdog?.unstartedHolds },
   { key: "suppressedRepairs", label: "of them, behind a suppressed disposition repair", from: (s) => s.watchdog?.suppressedRepairs },
+  { key: "boardCancelledHolds", label: "of them, behind a run the board cancelled", from: (s) => s.watchdog?.boardCancelledHolds },
   { key: "pausedHolds", label: "holds from a paused run lifted", minutes: 15, from: (s) => s.watchdog?.pausedHolds },
   { key: "heals", label: "blockers stuck on a failed clean-up repaired", minutes: 15, from: (s) => s.watchdog?.heals },
   { key: "deadLinks", label: "links to a closed workspace cleared", minutes: 15, from: (s) => s.watchdog?.deadLinks },
@@ -60,6 +61,7 @@ export const COUNTERS = [
   { key: "stuckPauses", label: "unfinished pauses reported", minutes: 15, from: (s) => s.watchdog?.stuckPauses },
   { key: "mergedApprovals", label: "issues approved after their PR merged", minutes: 3, from: (s) => s.watchdog?.mergedApprovals },
   { key: "pausedAddressees", label: "cards for a paused teammate sent back to them", minutes: 5, from: (s) => s.watchdog?.pausedAddressees },
+  { key: "detachedRuns", label: "runs left running after a restart reported", minutes: 15, from: (s) => s.watchdog?.detachedRuns },
   { key: "stuck", label: "wakes stuck behind a stopped run, reported", from: (s) => s.watchdog?.stuck },
   // cost sync
   { key: "costPosts", label: "run costs posted", from: (s) => s.costSync?.posted },

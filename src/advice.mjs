@@ -70,7 +70,7 @@ export function advise(facts) {
     blockersWake = null, // every blocker done, and the blockers-resolved wake's run (the assignee's) got under way: { runId, status }
     selfWake = null, // an agent keeps waking itself with its runs' posted final messages (self-wakes.mjs): { name, count }
     pauseHold = null, // the hold is from a run a pause cancelled (watchdog 18): { ownerName, runId, waiting, held }
-    unstartedHold = null, // the hold is from a run Paperclip cancelled before it started, or a disposition repair it suppressed (watchdog 22): { ownerName, runId, errorCode, problems, route, suppressed }
+    unstartedHold = null, // the hold is from a run Paperclip cancelled before it started, a disposition repair it suppressed, or a run the board cancelled (watchdog 22): { ownerName, runId, errorCode, problems, route, suppressed, boardCancel }
     workspaceValidation = null, // Paperclip refused the assignee's runs at setup on the workspace (worktree-links.mjs): { reason, reasonCode, paths, repoUrl, nextAction }
     extensionError = null, // an agent's build fails on extensions.relativeWorktrees (worktree-links.mjs): { paths, in }
     config = {},
@@ -331,7 +331,7 @@ export function advise(facts) {
     if (problems.length) {
       return {
         what: `${what} It can't be released yet: ${problems.join("; ")}.`,
-        steps: [unstartedHoldRemedy({ problems, errorCode: unstartedHold.errorCode, identifier, ownerName: unstartedHold.ownerName, returnName: unstartedHold.returnName, claimed: unstartedHold.claimed, suppressed: unstartedHold.suppressed })],
+        steps: [unstartedHoldRemedy({ problems, errorCode: unstartedHold.errorCode, identifier, ownerName: unstartedHold.ownerName, returnName: unstartedHold.returnName, claimed: unstartedHold.claimed, suppressed: unstartedHold.suppressed ?? unstartedHold.boardCancel })],
         watchdog: "manual",
       };
     }
@@ -364,6 +364,19 @@ export function advise(facts) {
         ],
         watchdog: releasing ? "auto" : "manual",
         autoNote: "The watchdog does this by itself (WATCHDOG_RELEASE_HOLDS) and tells the board.",
+      };
+    }
+    if (unstartedHold.boardCancel) {
+      const auto = releasing && config.watchdogBoardCancelledHolds !== false;
+      return {
+        what: `${what} Cancelling the run was already your decision; what it did before then is unverified.${ciNow || ciHeld}`,
+        steps: [
+          `pch release ${identifier}   (shows the run and what releasing it does)`,
+          `pch release ${identifier} --apply   (records what the run did as unverified, moves the issue to todo and delivers the saved messages)`,
+          `Then make sure ${unstartedHold.ownerName ?? "the agent"} checks the branch before building on it.`,
+        ],
+        watchdog: auto ? "auto" : "manual",
+        autoNote: "The watchdog does this by itself once the run ended a stall window ago and the assignee is available (WATCHDOG_RELEASE_HOLDS, WATCHDOG_BOARD_CANCELLED_HOLDS), once per run, tells the board, and asks the agent to check the branch if nothing was saved.",
       };
     }
     return {

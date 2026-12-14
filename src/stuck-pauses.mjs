@@ -12,18 +12,26 @@
 // cancelled legacy runs with no process id and no acknowledged cancellation.
 //
 // The usage-limit check (16) tells the board about pauses it made itself. This tells it
-// about every other pause: once per pause, when the agent has been `pausing` for 15
-// minutes with no run of its going (a run still stopping is a pause doing its job), and
+// about every other pause: once per pause, when the agent has been `pausing` for 10
+// minutes (15 up to 1.22) with no run of its going (a run still stopping is a pause doing its job), and
 // says whether a resume is waiting on it. It logs when Paperclip finishes the pause, and
-// tells the board then too if the agent is running again. It never writes anything to
+// tells the board then too if the agent is running again. It reads each agent by itself
+// (GET /api/agents/:id): the company's list can lag behind. It never writes anything to
 // Paperclip: proving a run stopped is Paperclip's to do, and a fix to its database the
-// board's (troubleshooting.md, "A pause that never finishes").
+// board's (troubleshooting.md, "A pause that never finishes"). WATCHDOG_STUCK_PAUSE_FIX,
+// when set, is the board's own command for that fix, quoted in the note; never run.
 
 import { ACTIVE_RUN, ts } from "./util.mjs";
 import { limitPaused, PAUSE_HOLDERS } from "./limits.mjs";
 
-// The same wait as the usage-limit check's (limits.mjs PAUSE_STUCK_MS).
-export const PAUSE_STUCK_MS = 15 * 60_000;
+// How long a pause may take before the board is told (15 minutes up to 1.22).
+export const PAUSE_STUCK_MS = 10 * 60_000;
+// The company's agent list can lag behind the agent itself (seen on 2026.1207.0: listed
+// idle and ready while GET /api/agents/:id said paused and pausing, and the other way
+// round). Agents the list shows in a pause's lifecycle, and any with a stuck pause noted,
+// are read afresh every tick; the rest this often.
+const FULL_READ_MS = 5 * 60_000;
+const LIFECYCLE = new Set(["pausing", "resuming"]);
 
 const holdsOf = (agent) => (Array.isArray(agent?.lifecycleHolds) ? agent.lifecycleHolds : agent?.pauseReason ? [agent.pauseReason] : null);
 
@@ -38,7 +46,7 @@ export function duration(ms) {
 }
 
 // The note for the board about one agent.
-export function stuckPauseNote({ name, pausedAt, now, resumeWaits, attempts = null }) {
+export function stuckPauseNote({ name, pausedAt, now, resumeWaits, attempts = null, fix = "" }) {
   const at = new Date(pausedAt).toISOString().slice(11, 16);
   return (
     `${name} was paused ${duration(now - pausedAt)} ago (${at} UTC), and Paperclip still hasn't finished the pause (lifecycle state \`pausing\`` +
@@ -46,7 +54,8 @@ export function stuckPauseNote({ name, pausedAt, now, resumeWaits, attempts = nu
     `)${resumeWaits ? `. ${name} has been resumed since, but a resume takes effect only once the pause finishes, so it stays paused` : ""}. ` +
     `No run of ${name}'s is going: one of its old runs or workspace leases is what Paperclip can't prove has stopped. ` +
     "Paperclip retries about once a minute and reads every run the agent has ever had each time, so a pause that can't finish also costs memory. " +
-    PAUSE_HOLDERS
+    PAUSE_HOLDERS +
+    (fix ? ` To finish it, run this where Paperclip runs (your fix, from WATCHDOG_STUCK_PAUSE_FIX): \`${fix}\`` : "")
   );
 }
 
@@ -56,12 +65,38 @@ export function createStuckPauseCheck({ ctx, records, state, stats, dryRunSeen, 
   const { api, config, log } = ctx;
   const now = () => ctx.now();
 
-  async function check(companyId, agents) {
+  const readAt = new Map(); // agentId → when it was last read by itself
+
+  // The agents as Paperclip has them: those the list shows paused (or in a pause's
+  // lifecycle) every tick, every other one every FULL_READ_MS.
+  async function fresh(listed) {
+    const out = new Map();
+    for (const agent of listed.values()) {
+      const noted = records.has(record.stuckPause(agent.id));
+      const due = noted || LIFECYCLE.has(agent.lifecycleState) || (agent.status === "paused" && !agent.lifecycleState) ||
+        now() - (readAt.get(agent.id) ?? 0) >= FULL_READ_MS;
+      if (!due) {
+        out.set(agent.id, agent);
+        continue;
+      }
+      const read = await api.request("GET", `/api/agents/${agent.id}`).catch(() => null);
+      if (read) readAt.set(agent.id, now());
+      // A noted agent that couldn't be read is left out this tick: the list may lag, and
+      // "finished" or "running again" must come from the agent itself.
+      if (!read && noted) continue;
+      out.set(agent.id, read && read.id === agent.id ? { ...agent, ...read } : agent);
+    }
+    return out;
+  }
+
+  async function check(companyId, listed) {
+    const agents = await fresh(listed);
     // Pauses noted before: finished now, or another pause since.
     for (const [key, r] of [...records.entries()]) {
       if (!key.startsWith("stuck-pause:") || r?.companyId !== companyId) continue;
       const agentId = key.slice("stuck-pause:".length);
       const agent = agents.get(agentId);
+      if (!agent && listed.has(agentId)) continue; // listed, but couldn't be read by itself: next tick
       if (agent && agent.lifecycleState === "pausing" && ts(agent.pausedAt) === r.pausedAt) continue; // still stuck: told once
       records.delete(key);
       state.touch();
@@ -97,7 +132,7 @@ export function createStuckPauseCheck({ ctx, records, state, stats, dryRunSeen, 
       state.touch();
       stats.stuckPauses = (stats.stuckPauses ?? 0) + 1;
       log.warn("watchdog: Paperclip hasn't finished pausing an agent", extra);
-      await noteToBoard(companyId, stuckPauseNote({ name: agent.name, pausedAt, now: now(), resumeWaits, attempts: Number.isFinite(attempts) ? attempts : null }), { agent: agent.name });
+      await noteToBoard(companyId, stuckPauseNote({ name: agent.name, pausedAt, now: now(), resumeWaits, attempts: Number.isFinite(attempts) ? attempts : null, fix: config.watchdogStuckPauseFix }), { agent: agent.name });
     }
   }
 

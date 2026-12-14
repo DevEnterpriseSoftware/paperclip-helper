@@ -10,7 +10,7 @@ import { classifyFailure, labelOf, localZone, resetLabel } from "./limits.mjs";
 import { issueActivity, stagesWipe } from "./stages.mjs";
 import { isBackstop, monitorPending, runRefs, waitingOn } from "./ci-runs.mjs";
 import { selfWakeLoop } from "./self-wakes.mjs";
-import { claimedOnly, handOnRoute, heldReviewRoute, holdFacts, neverStarted, PAUSE_CANCEL, ranText, RECONCILIATION_CAUSE, releaseProblems, suppressedRepair, suppressionOf } from "./release.mjs";
+import { boardCancelled, ranMinutes, claimedOnly, handOnRoute, heldReviewRoute, holdFacts, neverStarted, PAUSE_CANCEL, ranText, RECONCILIATION_CAUSE, releaseProblems, suppressedRepair, suppressionOf } from "./release.mjs";
 import { describeWakes } from "./paused-holds.mjs";
 import { codeLabel, EXTENSION_ERROR, hostPaths, meaningOf, readWorkspace, RECOVERY_KIND, VALIDATION_FAILED, validationOf } from "./worktree-links.mjs";
 import { blockersWakeOf, harnessOf, ranRun, ts } from "./util.mjs";
@@ -158,6 +158,13 @@ async function whyReport(ctx, identifier, out) {
             `Held run was a suppressed disposition repair: Paperclip suppressed ${ownerName ?? "the agent"}'s run ${String(hold.runId).slice(0, 8)} itself ` +
               `("${suppressed.error}"; it ${suppressed.ran}, no usage), and its own recovery action for it is already resolved.`,
           );
+        } else if (facts && !unstarted && boardCancelled(facts)) {
+          // A run the board cancelled itself (watchdog 22 too, plain release only).
+          const ownerName = await nameOf(hold.agentId ?? source.agentId);
+          const problems = releaseProblems(facts);
+          const boardCancel = { ran: ranMinutes(facts.run) };
+          unstartedHold = { ownerName, runId: hold.runId, errorCode: source.errorCode, problems, route: null, handOn: null, targetName: null, returnName: null, claimed: false, boardCancel };
+          out(`Held run was cancelled by the board: ${ownerName ?? "the agent"}'s run ${String(hold.runId).slice(0, 8)}${boardCancel.ran ? `, after it ${boardCancel.ran}` : ""}.`);
         } else if (facts && unstarted) {
           const ownerName = await nameOf(hold.agentId ?? source.agentId);
           const route = heldReviewRoute(facts);

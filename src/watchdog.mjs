@@ -313,6 +313,7 @@ import { createStagesCheck } from "./stages.mjs";
 import { findIdentifiers } from "./identifiers.mjs";
 import { createResumeSweep, PARTICIPANT_RECOVERY_CAUSE, reviewParticipantOf } from "./resume.mjs";
 import { createStuckPauseCheck } from "./stuck-pauses.mjs";
+import { createDetachedRunCheck } from "./detached-runs.mjs";
 import { createPausedHoldCheck, pausedHoldSteps, pausedHoldWhy } from "./paused-holds.mjs";
 import { createUnstartedHoldCheck } from "./unstarted-holds.mjs";
 import { noteToBoard } from "./board-note.mjs";
@@ -385,6 +386,8 @@ const record = {
   executedHold: (issue, runId) => `executed-hold:${issue.id}:${runId}`, // a hold behind a run that executed, reported once
   unstartedFollowUp: (issue, runId) => `unstarted-follow-up:${issue.id}:${runId}`, // after such a release with nothing delivered: { at, companyId, issueId, assigneeId }
   unstartedHandOn: (issue, runId) => `unstarted-hand-on:${issue.id}:${runId}`, // after a hand-on release: { at, companyId, issueId, holdAgentId, targetId, kind }
+  detachedRun: (runId) => `detached-run:${runId}`, // a run left running with a lost process, told to the board once: { count, at, companyId }
+  paperclipStart: () => "paperclip-start", // when Paperclip's process last started (GET /api/health): { count, at, startedAt }
   readyToQueue: (issue, pr) => `ready:${issue.id}:${pr.repo}#${pr.number}:${pr.sha}`, // the board's note that a PR is ready to queue
 };
 
@@ -398,7 +401,7 @@ export function createWatchdog(outerCtx, state, deps = {}) {
   const stats = {
     ticks: 0, lastTickAt: null, lastTickMs: null, nudges: 0, heals: 0, stuck: 0, retries: 0, releases: 0, deadLinks: 0, questions: 0,
     ciReports: 0, ciReruns: 0, ciBackstops: 0, ciBackstopsPulled: 0, ciBackstopsRaised: 0, selfWakes: 0, returned: 0, resumed: 0, limitPauses: 0, limitResumes: 0, reopened: 0, wipes: 0, pausedHolds: 0,
-    runnerProblems: 0, readyNotes: 0, worktreeLinkNotes: 0, unstartedHolds: 0, suppressedRepairs: 0, ciLoopsRestored: 0, stuckPauses: 0, mergedApprovals: 0, pausedAddressees: 0, lastError: null,
+    runnerProblems: 0, readyNotes: 0, worktreeLinkNotes: 0, unstartedHolds: 0, suppressedRepairs: 0, ciLoopsRestored: 0, stuckPauses: 0, mergedApprovals: 0, pausedAddressees: 0, detachedRuns: 0, boardCancelledHolds: 0, lastError: null,
     // The last tick's requests, how many were answered from what the tick had already
     // read, its slowest checks and its slowest kinds of request (for `pch status`).
     lastTick: null,
@@ -419,6 +422,8 @@ export function createWatchdog(outerCtx, state, deps = {}) {
   const resumes = createResumeSweep({ ctx, records, state, stats, dryRunSeen, record, onSettled: (companyId) => pausedHolds.scanSoon(companyId) });
   // 15, a pause that doesn't finish (stuck-pauses.mjs): any pause but the usage-limit check's own.
   const stuckPauses = createStuckPauseCheck({ ctx, records, state, stats, dryRunSeen, record, noteToBoard: (companyId, text, extra) => noteToBoard(ctx, companyId, text, extra) });
+  // 24. Runs left running with a lost process after Paperclip restarted (detached-runs.mjs).
+  const detachedRuns = createDetachedRunCheck({ ctx, records, state, stats, dryRunSeen, record, agentFor: (id, agents) => agentFor(id, agents), noteToBoard: (companyId, text, extra) => noteToBoard(ctx, companyId, text, extra) });
   const wakeGuard = createWakeGuard({ ctx, records, state, noteToBoard: (companyId, text, extra) => noteToBoard(ctx, companyId, text, extra) });
   // One log line per issue, rule and decision, for the watchdog's skips (this process).
   const decided = new Set();
@@ -1768,6 +1773,7 @@ export function createWatchdog(outerCtx, state, deps = {}) {
           await run("resume sweep", companyId, () => resumes.check(companyId, agents, started));
         }
         if (listed) await run("stuck pauses", companyId, () => stuckPauses.check(companyId, agents));
+        if (config.watchdogDetachedRuns) await run("lost runs", companyId, () => detachedRuns.check(companyId, agents));
         if (config.watchdogClearDeadLinks) {
           await run("dead links", companyId, () => checkDeadLinks(companyId, agents));
           await run("scheduled workspaces", companyId, () => checkScheduledWorkspaces(companyId, agents));
@@ -1817,6 +1823,9 @@ export function createWatchdog(outerCtx, state, deps = {}) {
         clearDeadLinks: config.watchdogClearDeadLinks,
         routeQuestions: config.watchdogRouteQuestions,
         pausedAddresseeCards: config.watchdogRouteQuestions && config.watchdogPausedAddresseeCards,
+        detachedRuns: config.watchdogDetachedRuns,
+        boardCancelledHolds: config.watchdogReleaseHolds && config.watchdogBoardCancelledHolds,
+        stuckPauseFix: Boolean(config.watchdogStuckPauseFix),
         approveMerged: config.watchdogApproveMerged ? (mergedApprovals ? true : "off: needs a GitHub token and GITHUB_OWNER_LOGIN") : false,
         ciRuns: config.watchdogCiRuns ? (github ? true : "off: no GitHub token (GITHUB_TOKEN or GITHUB_TOKEN_FILE)") : false,
         ciRerunJobs: config.watchdogCiRerunJobs || null,

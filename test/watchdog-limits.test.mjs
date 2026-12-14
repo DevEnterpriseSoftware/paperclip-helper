@@ -744,7 +744,7 @@ test("an agent whose pause never finished stays paused after its resume: the boa
   assert.ok(limitRecord(env).resumedAt);
 });
 
-test("a pause Paperclip hasn't finished 15 minutes later is told to the board once, with why it matters, and logged when it finishes", async (t) => {
+test("a pause Paperclip hasn't finished 10 minutes later is told to the board once, with why it matters, and logged when it finishes", async (t) => {
   const env = lifecycleEnv(await limitEnv(t));
   const engineer = claude(env.db, "Engineer");
   const reviewer = claude(env.db, "Reviewer");
@@ -756,12 +756,12 @@ test("a pause Paperclip hasn't finished 15 minutes later is told to the board on
   const notes = () => env.db.comments.filter((c) => c.identifier === "ACM-1");
   assert.equal(notes().length, 1, "the limit note");
 
-  env.clock.at += 10 * MIN;
+  env.clock.at += 8 * MIN;
   await env.watchdog.tick();
-  assert.equal(notes().length, 1, "not yet: Paperclip gets fifteen minutes");
+  assert.equal(notes().length, 1, "not yet: Paperclip gets ten minutes");
 
   engineer.lifecycleOperation = { attempts: 17 };
-  env.clock.at += 6 * MIN;
+  env.clock.at += 8 * MIN;
   await env.watchdog.tick();
   assert.equal(notes().length, 2);
   assert.match(

@@ -279,6 +279,10 @@ test("pausedAddressee: a teammate named as paused in the card's question, not it
   assert.equal(pausedAddressee(card("Gilfoyle paused the migration halfway; should I finish it or roll it back?"), more), null, "something Gilfoyle paused");
   assert.equal(pausedAddressee(card("The release is paused pending sign-off: ship it?"), more), null, "a word, not the agent's name");
   assert.equal(pausedAddressee(card("Keep pausing deploys until the CEO decides?"), more), null);
+  // The refusal said in full: the name, then much later in the sentence why ("because he is paused").
+  assert.equal(pausedAddressee(card("Gilfoyle can't take the question: Paperclip refused my card with a 422 error because he is paused. Who rules on the schema?"), agents)?.id, "g");
+  assert.equal(pausedAddressee(card("I asked Gilfoyle for the ruling, but Paperclip refused the question with a 422 since she's currently paused."), agents)?.id, "g");
+  assert.equal(pausedAddressee(card("Gilfoyle reviewed the plan yesterday and approved it, while the release itself is paused for the freeze."), agents), null, "far off, and not about him");
 });
 
 test("a card asked of the board because the teammate was paused is answered once they are back: ask them directly", async (t) => {

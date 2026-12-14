@@ -119,11 +119,15 @@ function ago(iso) {
 // board instead: "Who can rule while Gilfoyle is paused?". The teammate named as being
 // paused: its name (as written, case and all), then within 60 characters of the same
 // sentence "is paused" or "was paused" (also "are", "were", "been", "being", with
-// "still" or "currently" between), so "Gilfoyle paused the migration" and "the release
-// is paused" don't count. Exactly one agent, not the asker; null otherwise. The watchdog
+// "still" or "currently" between), or anywhere later in the sentence "because he is
+// paused" (she, they, it; "since" or "as"), so "Gilfoyle paused the migration" and "the
+// release is paused" don't count. Exactly one agent, not the asker; null otherwise. The watchdog
 // answers such a card once the teammate is back: ask them directly.
 const PAUSED = /\b(?:is|was|are|were|been|being)\s+(?:still\s+|currently\s+)?paused\b/;
 const NEAR = 60;
+// Further on in the same sentence, the reason given with a pronoun: "Gilfoyle cannot answer:
+// Paperclip rejected the agent question with HTTP 422 because he is paused".
+const PAUSED_BECAUSE = /\b(?:because|since|as)\s+(?:he|she|they|it)(?:\s+(?:is|was|are|were)|['’](?:s|re))\s+(?:still\s+|currently\s+)?paused\b/i;
 export function pausedAddressee(card, agents) {
   const text = cardText(card, 4000);
   const found = new Set();
@@ -132,7 +136,8 @@ export function pausedAddressee(card, agents) {
       if (!agent?.name || agent.id === card?.createdByAgentId) continue;
       const name = new RegExp(`(?<![\\w])${agent.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w])`, "g");
       for (const m of sentence.matchAll(name)) {
-        if (PAUSED.test(sentence.slice(m.index + m[0].length, m.index + m[0].length + NEAR))) found.add(agent);
+        const after = sentence.slice(m.index + m[0].length);
+        if (PAUSED.test(after.slice(0, NEAR)) || PAUSED_BECAUSE.test(after)) found.add(agent);
       }
     }
   }

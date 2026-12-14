@@ -494,8 +494,8 @@ const RESUME_WATCH_MS = 24 * 60 * 60_000;
 // A pause Paperclip accepted but hasn't finished: the board is told after this long.
 // Paperclip retries an unfinished pause about once a minute, and each try reads every
 // run the agent has ever had, so one that can never finish costs memory all the while
-// (docs/paperclip-internals.md, Agents).
-const PAUSE_STUCK_MS = 15 * 60_000;
+// (docs/paperclip-internals.md, Agents). The same wait as for any other pause (stuck-pauses.mjs).
+const PAUSE_STUCK_MS = 10 * 60_000;
 // Ticks an agent may stay busy (its runs keep it from being paused) before the log says so.
 const LONG_WAIT_TICKS = 30;
 
@@ -875,7 +875,8 @@ export function createLimitCheck({ api, config, log, records, state, now, stats,
       (attempts.length ? `, ${Math.max(...attempts)} attempts so far` : "") +
       "). Paperclip retries a pause about once a minute until it can prove that every run the agent has ever had has stopped, " +
       "and each try reads all of those runs: on a long run history that can take gigabytes of memory, enough to crash Paperclip at Node's default heap limit. " +
-      `The resume at the reset can't take effect until the pause finishes. ${PAUSE_HOLDERS}`;
+      `The resume at the reset can't take effect until the pause finishes. ${PAUSE_HOLDERS}` +
+      (config.watchdogStuckPauseFix ? ` To finish it, run this where Paperclip runs (your fix, from WATCHDOG_STUCK_PAUSE_FIX): \`${config.watchdogStuckPauseFix}\`` : "");
     for (const { entry, agent } of slow) {
       entry.pausingNoted = true;
       log.warn("watchdog: Paperclip hasn't finished pausing an agent the watchdog paused", lifecycleOf(agent, entry.name));

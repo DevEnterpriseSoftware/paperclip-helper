@@ -74,7 +74,7 @@
 import { asleep, ts, WATCHDOG_SIGNATURE } from "./util.mjs";
 import { noteToBoard } from "./board-note.mjs";
 import {
-  actsAsUser, claimedOnly, handOnRoute, handOnText, heldBackstop, heldReviewRoute, neverStarted, ranWork, releaseHandedOn, releaseHeldReview, releaseHold, releaseProblems,
+  actsAsUser, boardCancelled, ranMinutes, claimedOnly, handOnRoute, handOnText, heldBackstop, heldReviewRoute, neverStarted, ranWork, releaseHandedOn, releaseHeldReview, releaseHold, releaseProblems,
   releaseRebuiltReview, reviewPending, unprovable, UPSTREAM_RELEASED_CODES, suppressedRepair, suppressionOf, ranText, SUPPRESSED_REPAIR_SETTLE_MS,
 } from "./release.mjs";
 import { activeOn } from "./util.mjs";
@@ -93,7 +93,13 @@ const short = (id) => String(id ?? "?").slice(0, 8);
 
 // "Alice's run 1a2b3c4d, which Paperclip cancelled before it started (issue_assignee_changed)"
 // With `suppressed` (a disposition repair Paperclip suppressed): its reason and how long it ran.
-export function unstartedHoldWhy({ ownerName, runId, errorCode, claimed = false, suppressed = null }) {
+export function unstartedHoldWhy({ ownerName, runId, errorCode, claimed = false, suppressed = null, boardCancel = null }) {
+  if (boardCancel) {
+    return (
+      `Paperclip holds every wake on this issue behind ${ownerName ?? "an agent"}'s run ${short(runId)}, which the board cancelled` +
+      `${boardCancel.ran ? ` after it ${boardCancel.ran}` : ""}, and never releases that hold by itself (legacy_execution_requires_reconciliation)`
+    );
+  }
   if (suppressed) {
     return (
       `Paperclip holds every wake on this issue behind ${ownerName ?? "an agent"}'s run ${short(runId)}, a disposition repair it suppressed itself ` +
@@ -112,6 +118,7 @@ export function unstartedHoldWhy({ ownerName, runId, errorCode, claimed = false,
 // What lifts it when the watchdog won't: for the board's note and `pch why`.
 export function unstartedHoldRemedy({ problems, errorCode, identifier, ownerName = null, returnName = null, claimed = false, suppressed = null }) {
   const review = problems.some((p) => /review stage is pending/.test(p));
+  // `suppressed`: a suppressed repair, or a run the board cancelled (only the plain release).
   if (suppressed) {
     // Only the plain release: anything in its way is yours to sort out, or to release by hand.
     if (review) return `The watchdog leaves a held review to you: \`pch release ${identifier}\` shows what a release would do to it.`;
@@ -192,7 +199,15 @@ export function createUnstartedHoldCheck({ ctx, records, state, stats, dryRunSee
     // repair that got a few seconds in is released only the plain way.
     const unstarted = neverStarted(facts);
     const suppressed = !unstarted && suppressedRepair(facts) ? { error: suppressionOf(run), ran: ranText(run) } : null;
-    if (!unstarted && !suppressed) return reportExecuted(facts, companyId, agents);
+    // A run the board cancelled from its page: stopping it was already the board's decision,
+    // and the reconciliation Paperclip holds the issue for asks the same person the same
+    // question, so the hold is released and the agent woken to check its branch.
+    const boardCancel = !unstarted && !suppressed && config.watchdogReleaseHolds && config.watchdogBoardCancelledHolds && boardCancelled(facts)
+      ? { ran: ranMinutes(run) }
+      : null;
+    if (!unstarted && !suppressed && !boardCancel) return reportExecuted(facts, companyId, agents);
+    // Only the plain release for these two: no review or hand-on routes.
+    const plainOnly = Boolean(suppressed || boardCancel);
 
     const who = issue.identifier ?? issue.id;
     const key = record.release(issue, hold.runId); // shared with 7: one release per held run
@@ -203,7 +218,8 @@ export function createUnstartedHoldCheck({ ctx, records, state, stats, dryRunSee
       if (now() - prior.at >= stallMs && !records.has(back)) {
         records.set(back, { count: 1, at: now() });
         state.touch();
-        await noteToBoard(ctx, companyId, `${who}: the watchdog released a hold behind run ${short(hold.runId)}, which never started, and Paperclip holds the issue behind it again. See \`pch why ${who}\`.`, { issue: who, sourceRun: hold.runId });
+        const what = boardCancel ? "which the board cancelled" : suppressed ? "a disposition repair Paperclip suppressed" : "which never started";
+        await noteToBoard(ctx, companyId, `${who}: the watchdog released a hold behind run ${short(hold.runId)}, ${what}, and Paperclip holds the issue behind it again. See \`pch why ${who}\`.`, { issue: who, sourceRun: hold.runId });
       }
       return;
     }
@@ -219,21 +235,21 @@ export function createUnstartedHoldCheck({ ctx, records, state, stats, dryRunSee
     const nameOf = (id) => (id && agents.get(id)?.name) ?? (id === owner?.id ? owner?.name : id === assignee?.id ? assignee?.name : null);
     const wakes = await waitingWakes(api, issue.id);
     const claimed = claimedOnly(run);
-    const why = unstartedHoldWhy({ ownerName: owner?.name, runId: hold.runId, errorCode: run.errorCode, claimed, suppressed });
+    const why = unstartedHoldWhy({ ownerName: owner?.name, runId: hold.runId, errorCode: run.errorCode, claimed, suppressed, boardCancel });
     const held = wakes.length ? `: ${describeWakes(wakes, nameOf)} won't start` : "";
     const saved = facts.queue?.entries?.length ?? hold.savedMessageCount ?? 0;
-    const logExtra = { issue: who, sourceRun: hold.runId, errorCode: run.errorCode, waiting: wakes.length, saved, ...(suppressed ? { suppressedRepair: true } : {}) };
+    const logExtra = { issue: who, sourceRun: hold.runId, errorCode: run.errorCode, waiting: wakes.length, saved, ...(suppressed ? { suppressedRepair: true } : {}), ...(boardCancel ? { boardCancelled: true } : {}) };
 
     // Paperclip's own sweep first; a suppressed repair's hold a while longer.
     if (now() - ts(run.finishedAt) < (suppressed ? Math.max(stallMs, SUPPRESSED_REPAIR_SETTLE_MS) : stallMs)) return;
     // A held review: released keeping it when Paperclip has it in blocked or todo, or
     // its first stage started again when nothing in it is lost (release.mjs heldReviewRoute).
-    const route = suppressed ? null : heldReviewRoute(facts);
+    const route = plainOnly ? null : heldReviewRoute(facts);
     // The issue belongs elsewhere: the held run's agent is asked to hand it on (release.mjs handOnRoute).
-    const handOn = route || suppressed ? null : handOnRoute(facts);
+    const handOn = route || plainOnly ? null : handOnRoute(facts);
     const target = handOn ? await agentFor(handOn.targetAgentId, agents).catch(() => null) : null;
-    let problems = suppressed ? releaseProblems(facts) : releaseProblems(facts, { heldReview: true, handOn: Boolean(handOn) });
-    if (suppressed && issue.assigneeUserId) problems = [...problems, "the issue is assigned to a person"];
+    let problems = plainOnly ? releaseProblems(facts) : releaseProblems(facts, { heldReview: true, handOn: Boolean(handOn) });
+    if (plainOnly && issue.assigneeUserId) problems = [...problems, "the issue is assigned to a person"];
     if (route === "lossless" && issue.status === "blocked" && !actsAsUser(await ctx.identity().catch(() => null))) {
       problems = [...problems, "only a board user's comment moves a blocked review to todo with its stage kept, and the helper's Paperclip key isn't a user's"];
     }
@@ -246,7 +262,7 @@ export function createUnstartedHoldCheck({ ctx, records, state, stats, dryRunSee
         `problems:${problems.join("|")}`,
         companyId,
         `${who}: ${why}${held}. The watchdog won't release it: ${problems.join("; ")}. ` +
-          unstartedHoldRemedy({ problems, errorCode: run.errorCode, identifier: who, ownerName: owner?.name, returnName: nameOf(issue.executionState?.returnAssignee?.agentId), claimed, suppressed }),
+          unstartedHoldRemedy({ problems, errorCode: run.errorCode, identifier: who, ownerName: owner?.name, returnName: nameOf(issue.executionState?.returnAssignee?.agentId), claimed, suppressed: suppressed ?? boardCancel }),
         { ...logExtra, problems, reviewPending: reviewPending(issue) },
       );
     }
@@ -269,7 +285,7 @@ export function createUnstartedHoldCheck({ ctx, records, state, stats, dryRunSee
     if (config.dryRun) {
       if (!dryRunSeen.has(key)) {
         dryRunSeen.add(key);
-        log("watchdog: would release a hold behind a run that never started (dry run)", logExtra);
+        log(`watchdog: would release a hold behind a run ${boardCancel ? "the board cancelled" : "that never started"} (dry run)`, logExtra);
       }
       return;
     }
@@ -277,7 +293,10 @@ export function createUnstartedHoldCheck({ ctx, records, state, stats, dryRunSee
     records.set(key, { count: 1, at: now(), ...(retry ? { retried: true } : {}) });
     state.touch();
     const options = {
-      note: suppressed
+      note: boardCancel
+        ? `Released by Paperclip Helper's watchdog: the board cancelled run ${hold.runId}, so the decision Paperclip holds the issue for was already made. ` +
+          "What the run did before it was cancelled is unverified; its agent checks the branch before continuing."
+        : suppressed
         ? `Released by Paperclip Helper's watchdog: run ${hold.runId} was a disposition repair Paperclip suppressed itself ("${suppressed.error}"; it ${suppressed.ran}, with no usage), ` +
           "so there was nothing to reconcile and Paperclip could never release this hold by itself."
         : `Released by Paperclip Helper's watchdog: run ${hold.runId} was cancelled before it started (${run.errorCode}), ` +
@@ -326,7 +345,8 @@ export function createUnstartedHoldCheck({ ctx, records, state, stats, dryRunSee
       return;
     }
     stats.releases += 1;
-    if (suppressed) stats.suppressedRepairs = (stats.suppressedRepairs ?? 0) + 1;
+    if (boardCancel) stats.boardCancelledHolds = (stats.boardCancelledHolds ?? 0) + 1;
+    else if (suppressed) stats.suppressedRepairs = (stats.suppressedRepairs ?? 0) + 1;
     else stats.unstartedHolds = (stats.unstartedHolds ?? 0) + 1;
     const plural = (n) => `${n} saved message${n === 1 ? "" : "s"}`;
     const delivered = result.delivered
@@ -349,13 +369,17 @@ export function createUnstartedHoldCheck({ ctx, records, state, stats, dryRunSee
       });
       state.touch();
     } else if (!delivered && !result.review && !result.backstop && !ci?.reported && !ci?.running) {
-      records.set(record.unstartedFollowUp(issue, hold.runId), { count: 0, at: now(), companyId, issueId: issue.id, assigneeId: assignee.id, errorCode: run.errorCode, ...(suppressed ? { suppressed: true } : {}) });
+      records.set(record.unstartedFollowUp(issue, hold.runId), {
+        count: 0, at: now(), companyId, issueId: issue.id, assigneeId: assignee.id, errorCode: run.errorCode,
+        ...(suppressed ? { suppressed: true } : {}), ...(boardCancel ? { boardCancel: true } : {}),
+      });
       state.touch();
     }
     await noteToBoard(
       ctx,
       companyId,
-      `${who}: ${why}${held}. The watchdog released it${stageText}${handOnStep}, recording that the run performed nothing` +
+      `${who}: ${why}${held}. The watchdog released it${stageText}${handOnStep}, ` +
+        `${boardCancel ? "recording what the run did as unverified (the agent checks the branch)" : "recording that the run performed nothing"}` +
         `${delivered ? `, and ${delivered}` : ""}${result.monitorRestored ? ". Its monitor, cleared by Paperclip on the way, is set again" : ""}` +
         `${result.backstop === "restored" ? ". The issue is back in progress with the Helper's CI backstop monitor, which the release cleared, so the agent's next run ends with its wait in place" : ""}` +
         `${result.backstop === "kept" ? ". The Helper's CI backstop monitor still holds the wait" : ""}` +
@@ -465,10 +489,13 @@ export function createUnstartedHoldCheck({ ctx, records, state, stats, dryRunSee
         issue,
         record.releaseNudge(issue, runId),
         agent,
-        (r.suppressed
-          ? "Paperclip held this issue behind a disposition repair run of yours that it suppressed itself, and couldn't release the hold by itself. "
-          : `Paperclip held this issue behind a run of yours it had cancelled before it started (${r.errorCode}), and couldn't release the hold by itself. `) +
-          "The watchdog has released it. That run did nothing, so there is nothing of it to check: please continue this issue.",
+        r.boardCancel
+          ? "Paperclip held this issue behind a run of yours the board cancelled, and couldn't release the hold by itself. " +
+            "The watchdog has released it. What that run did before it was cancelled is unverified: check the workspace and the branch, then continue this issue."
+          : (r.suppressed
+            ? "Paperclip held this issue behind a disposition repair run of yours that it suppressed itself, and couldn't release the hold by itself. "
+            : `Paperclip held this issue behind a run of yours it had cancelled before it started (${r.errorCode}), and couldn't release the hold by itself. `) +
+            "The watchdog has released it. That run did nothing, so there is nothing of it to check: please continue this issue.",
         { reason: "released unstarted hold" },
       );
       done();

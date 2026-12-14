@@ -914,3 +914,89 @@ test("recoveryNotice tells the participant's notice apart; participantRecoveryAc
   assert.equal(reviewParticipantOf({ executionState: { status: "pending", currentParticipant: { type: "user", userId: "u" } } }), null);
   assert.equal(reviewParticipantOf({}), null);
 });
+
+// ---------------------------------------------------------------- Paperclip 2026.1202 and later
+
+// From 2026.1202.0 (paperclipai/paperclip#21336, #21406) the notices say what a person can
+// do: the assignee's in plain words, the review participant's in its own, and the Recovery
+// section's owner row reads "Waiting for you" rather than "Board decision required".
+const CANT_RUN = (name) =>
+  `${name} can't run right now, so Paperclip stopped this task instead of retrying it. ` +
+  "It is still assigned to them. To continue, resume or fix the agent, or assign the task to someone else.";
+const REVIEWER_UNAVAILABLE =
+  "The reviewer for this task cannot take work right now, so the review could not continue. " +
+  "Choose another reviewer, or press Retry once the reviewer is available.";
+
+test("recoveryNotice: the notices of Paperclip 2026.1202 and later", () => {
+  const issue = { id: uuid(), identifier: "ACM-1" };
+  const now = Date.now();
+  const current = recoveryComment(issue, { at: now, actionId: "a1", runId: "r1", owner: "Waiting for you" });
+  current.body = CANT_RUN("Carla");
+  assert.deepEqual(recoveryNotice(current), { kind: "assignee", actionId: "a1", notInvokable: true });
+  // Its own words say it was the agent, even when the run evidence doesn't name the pause.
+  current.metadata.sections = current.metadata.sections.filter((s) => s.title === "Recovery");
+  assert.equal(recoveryNotice(current).notInvokable, true);
+  // Without metadata, the body decides.
+  assert.deepEqual(recoveryNotice({ ...current, metadata: null }), { kind: "assignee", actionId: null, notInvokable: true });
+  assert.deepEqual(recoveryNotice({ ...current, metadata: null, body: CANT_RUN("The assigned agent") }), { kind: "assignee", actionId: null, notInvokable: true });
+  // The participant's notice.
+  const review = recoveryComment(issue, { at: now, actionId: "a2", runId: "r2", owner: "Waiting for you" });
+  review.body = REVIEWER_UNAVAILABLE;
+  assert.equal(recoveryNotice(review).kind, "participant");
+  assert.equal(recoveryNotice({ ...review, metadata: null }).kind, "participant");
+  // A reviewer that ran and didn't finish is not a pause.
+  const stalled = { ...review, body: "The reviewer for this task did not finish the review, even after Paperclip asked again. Choose a reviewer, or press Retry to ask the same reviewer again." };
+  assert.equal(recoveryNotice(stalled).kind, "assignee");
+  assert.equal(recoveryNotice({ ...stalled, metadata: null }), null);
+  // A notice for a person to fix (a usage limit, a login) still never counts.
+  const user = recoveryComment(issue, { at: now, actionId: "a3", runId: "r3", owner: "Waiting for you", responsibility: "user" });
+  assert.equal(recoveryNotice(user), null);
+  // An owner agent named in the row (Paperclip's own owner): not the board's.
+  assert.equal(recoveryNotice(recoveryComment(issue, { at: now, actionId: "a4", runId: "r4", owner: "Gilfoyle" })), null);
+});
+
+test("an issue blocked while its agent was paused is restored on resume with Paperclip 2026.1202's notice", async (t) => {
+  const env = await resumeEnv(t);
+  const carla = agent(env.db, { name: "Carla" });
+  await env.watchdog.tick();
+  pause(env, carla);
+  await env.watchdog.tick();
+  env.clock.at += MIN;
+  const issue = recoveryBlock(env.db, carla, { at: env.clock.at, previousStatus: "todo", comment: { owner: "Waiting for you" } });
+  const notice = env.db.comments.at(-1);
+  // Carla's own last word on the issue, from before the pause.
+  env.db.comments.splice(env.db.comments.length - 1, 0, {
+    id: uuid(), issueId: issue.id, identifier: issue.identifier, authorType: "agent", authorAgentId: carla.id, authorUserId: null,
+    body: "Tests pass locally; pushing the branch next for [@Reviewer](agent://00000000-0000-4000-8000-0000000000aa).", createdAt: iso(env.clock.at - 3 * MIN),
+  });
+  notice.body = CANT_RUN("Carla");
+  notice.presentation.title = "Agent needs attention";
+  env.clock.at += 5 * MIN;
+  resume(carla);
+  await env.watchdog.tick();
+  assert.equal(issue.status, "todo");
+  assert.equal(env.db.patches.length, 1);
+  assert.equal(restoredComments(env).length, 1);
+  assert.match(restoredComments(env)[0].body, /retrying the original owner \(the recovery block came from the pause\)\. Pick up from your last comment here \(\d{4}-\d\d-\d\d \d\d:\d\d UTC\):\n\n> Tests pass locally; pushing the branch next for @Reviewer\.\n\n_Paperclip Helper watchdog\._$/);
+  assert.equal(queuedRuns(env, issue)[0]?.agentId, carla.id);
+  env.clock.at += 10 * MIN;
+  await env.watchdog.tick();
+  assert.equal(env.db.patches.length, 1, "once");
+});
+
+test("a review whose paused participant couldn't be woken goes back to review with Paperclip 2026.1202's notice", async (t) => {
+  const env = await resumeEnv(t);
+  const reviewer = agent(env.db, { name: "Reviewer" });
+  await env.watchdog.tick();
+  pause(env, reviewer);
+  await env.watchdog.tick();
+  env.clock.at += MIN;
+  const issue = participantBlock(env.db, reviewer, { at: env.clock.at, body: REVIEWER_UNAVAILABLE });
+  env.db.comments.at(-1).metadata.sections[0].rows[1] = kv("Recovery owner", "Waiting for you");
+  env.clock.at += 5 * MIN;
+  resume(reviewer);
+  await env.watchdog.tick();
+  assert.equal(issue.status, "in_review");
+  assert.equal(env.db.patches[0]?.body.status, "in_review");
+  assert.equal(queuedRuns(env, issue)[0]?.agentId, reviewer.id);
+});

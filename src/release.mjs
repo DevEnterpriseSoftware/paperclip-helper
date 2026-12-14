@@ -575,6 +575,29 @@ async function deliverAfterRelease(api, id) {
 // other's actions are unverified.
 export const defaultOutcome = (facts) => (neverStarted(facts) || suppressedRepair(facts) ? "not_performed" : "mixed");
 
+// A run the board cancelled itself from its page (POST /api/heartbeat-runs/:id/cancel
+// stamps resultJson.cancelledByActorType "user" and the error exactly "Cancelled by a board
+// operator", routes/agents.ts, 2026.1207.0). Paperclip stamps the same actor on other
+// board actions that cancel a run: a subtree pause ("Cancelled by a board operator's
+// subtree pause", issue-tree-control.ts), a withdrawn interaction, and a comment that
+// interrupts (operator_interrupted). Only the run page's cancel counts: its exact error,
+// with the stamp when the result is shown. Only the run's own issue's hold.
+export const BOARD_CANCEL_TEXT = /^Cancelled by a board operator\.?$/;
+export function boardCancelled(facts) {
+  const { hold, run, issue } = facts ?? {};
+  if (hold?.cause !== RECONCILIATION_CAUSE || run?.status !== "cancelled" || !run.detailRead) return false;
+  if (run.errorCode === "operator_interrupted" || !BOARD_CANCEL_TEXT.test(String(run.error ?? "").trim())) return false;
+  const by = run.resultJson?.cancelledByActorType;
+  if (run.resultJson && by !== "user" && by !== "board") return false;
+  const runIssue = run.nativeIssueId ?? run.contextSnapshot?.issueId ?? run.issueId ?? null;
+  return !(runIssue && issue?.id && runIssue !== issue.id);
+}
+// "ran 80 min" (to the minute), or "" when the run has no start.
+export const ranMinutes = (run) => {
+  const ms = msBetween(run?.startedAt, run?.finishedAt);
+  return Number.isFinite(ms) && ms >= 0 ? `ran ${Math.max(1, Math.round(ms / 60_000))} min` : "";
+};
+
 // The evidence for a suppressed repair: its times, Paperclip's reason, and no usage.
 function suppressedEvidence(hold, run) {
   const times = run.startedAt ? `started ${run.startedAt} and finished ${run.finishedAt} (${ranText(run).replace("ran ", "")})` : `never started, finished ${run.finishedAt}`;
@@ -617,6 +640,9 @@ async function resolveRun(api, id, facts, { actionOutcome, note, signature }) {
             (actionOutcome === "not_performed" ? "" : ` The board recorded its actions as ${actionOutcome.replace("_", " ")}.`)
           : suppressed
             ? suppressedEvidence(hold, run) + (actionOutcome === "not_performed" ? "" : ` The board recorded its actions as ${actionOutcome.replace("_", " ")}.`)
+          : boardCancelled(facts) && actionOutcome === "mixed"
+            ? `Run ${hold.runId} was cancelled by a board user${ranMinutes(run) ? ` after it ${ranMinutes(run)}` : ""}. ` +
+              "What it did before it was cancelled is unverified; the assignee checks the workspace and branch before continuing."
           : `Run ${hold.runId} ended ${ended} and recorded no process that is still running. ` +
             (actionOutcome === "mixed"
               ? "What it did before stopping is unverified; the assignee checks the workspace and branch before continuing."

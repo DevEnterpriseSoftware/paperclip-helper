@@ -201,6 +201,12 @@ export function loadConfig(env = process.env) {
     watchdogReleaseHolds: bool("WATCHDOG_RELEASE_HOLDS", true),
     // 22: keep a hold whose agent waits on CI under the backstop until the run finishes (up to 1.21).
     watchdogKeepHoldsForCi: bool("WATCHDOG_KEEP_HOLDS_FOR_CI", false),
+    // 22: release the hold Paperclip puts on an issue after the board cancelled the run it
+    // was holding for (a run that did work), and wake the assignee.
+    watchdogBoardCancelledHolds: bool("WATCHDOG_BOARD_CANCELLED_HOLDS", true),
+    // 24: tell the board about runs Paperclip still shows running after a restart, with a
+    // process it lost track of (process_detached). Notes only: runs are never cancelled.
+    watchdogDetachedRuns: bool("WATCHDOG_DETACHED_RUNS", true),
     // 23: approve an issue back at your approval stage after you merged its PR.
     watchdogApproveMerged: bool("WATCHDOG_APPROVE_MERGED", true),
     // 10: answer a card asked of the board because the teammate it was for was paused,
@@ -252,6 +258,9 @@ export function loadConfig(env = process.env) {
     // the machine Paperclip runs on. Empty: the helper's own.
     watchdogLimitTimeZone: zone("WATCHDOG_LIMIT_TIME_ZONE"),
     watchdogNotifyIssue: get("WATCHDOG_NOTIFY_ISSUE"),
+    // 15: the command the board runs where Paperclip runs to finish a pause Paperclip can't
+    // (its database fix), quoted in the watchdog's note about such a pause. Never run.
+    watchdogStuckPauseFix: get("WATCHDOG_STUCK_PAUSE_FIX"),
     // Minutes an issue held by a run a pause cancelled must be quiet (no comment, status
     // move or reassignment by a person, no stage hand-off) before the watchdog continues it.
     watchdogHoldQuietMin: num("WATCHDOG_HOLD_QUIET_MIN", 60),
