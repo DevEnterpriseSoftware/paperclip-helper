@@ -141,6 +141,19 @@ export async function startFake({ db = emptyDb(), allowedHosts = null } = {}) {
   const requests = [];
   const failures = []; // { method, path (regex), status, body, times, hang, delay }
 
+  // Like Paperclip's issue run list (GET /api/issues/:id/runs, seen on 2026.1207.0): it
+  // withholds the run's error text (error: null) and trims resultJson to a summary, so a
+  // board cancel's error and cancelledByActorType are only on GET /api/heartbeat-runs/:id.
+  const LISTED_RESULT_KEYS = ["stopReason", "timeoutFired", "timeoutSource", "timeoutConfigured", "effectiveTimeoutSec", "executionCancellation"];
+  const listedRun = (entry) => {
+    const detail = db.heartbeatRuns.find((r) => r.id === (entry.runId ?? entry.id));
+    const result = entry.resultJson ?? detail?.resultJson ?? null;
+    const trimmed = result && typeof result === "object"
+      ? Object.fromEntries(LISTED_RESULT_KEYS.filter((k) => k in result).map((k) => [k, result[k]]))
+      : null;
+    return { ...entry, error: null, resultJson: trimmed };
+  };
+
   // Like Paperclip's PATCH /api/issues/:id and issue-comment-wakeup: a board user's
   // comment, or a move out of blocked or backlog to todo, wakes the assignee unless the
   // issue is done or cancelled or the agent can't be invoked (agent-eligibility.ts).
@@ -736,7 +749,7 @@ export async function startFake({ db = emptyDb(), allowedHosts = null } = {}) {
         wakeAssignee(issue, "issue_commented");
         return send(201, { id: comment.id, body: body.body });
       }
-      if (rest === "/runs") return send(200, db.issueRuns[issue.id] ?? []);
+      if (rest === "/runs") return send(200, (db.issueRuns[issue.id] ?? []).map(listedRun));
       if ((m = rest.match(/^\/documents\/([^/]+)$/))) {
         // Like Paperclip's issue documents: an update must name the latest revision (409 otherwise).
         const docs = (db.documents[issue.id] ??= {});

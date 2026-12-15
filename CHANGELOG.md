@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.23.1
+
+Holds behind a run the board cancelled are released, as 1.23.0 meant. On Paperclip 2026.1207.0 the watchdog released none of them: they waited an hour and were then reported to the board to judge.
+
+- **The run's own record decides, not the issue's run list** (`holdFacts` and the new `mergeRun` in release.mjs). The helper reads a held run twice: from the issue's run list (`GET /api/issues/:id/runs`) and by itself (`GET /api/heartbeat-runs/:id`), and up to 1.23.0 the list's values overwrote the run's. On 2026.1207.0 the list gives `error: null` and trims `resultJson` to its stop and timeout summary, so a board cancel's error ("Cancelled by a board operator") and `cancelledByActorType` were lost: `boardCancelled` never matched, and the hold went to the hour-long report for runs that executed. Now every value the run itself has wins, and the list only fills what the run leaves out (its own row keys, `contextIssueId` and `environmentLease`). The same overwrite hid Paperclip's reason for a disposition repair it suppressed, so the release evidence, the board's note and `pch why` quoted the error code instead of the reason. Such repairs were still released, since their error code or recovery action already said so.
+- **`pch worktrees --links --retry` reads the next run's validation from the run itself** (`awaitNextRuns`, worktree-links.mjs). It fetched the run only when the list row had no `resultJson`, and on 2026.1207.0 every row has the trimmed one, so a run refused for another reason was reported as refused on relative links again. It now fetches the run whenever the row carries no `workspaceValidation`.
+- **docs:** docs/paperclip-internals.md records that the issue's run list withholds the error and trims the result.
+- **Tests:** 748 in all. The fake Paperclip's issue run list now gives `error: null` and the trimmed `resultJson`, as 2026.1207.0 does, and the board-cancelled tests' run carries the result GET /api/heartbeat-runs/:id has. With 1.23.0's code, the board-cancelled release tests, the suppressed-repair evidence tests and the worktree retry test fail against it. New: `holdFacts` keeps the run's own error and result, and the list's `contextIssueId` and `environmentLease`. The `pch release` test for a run still running now marks the run itself running too, not only its list row, which only passed while the list overwrote the run.
+
 ## 1.23.0
 
 The board stops cleaning up after a host or WSL restart by hand. Runs Paperclip leaves running with a process it lost track of are reported with their pages, the hold left after the board cancels one is released, issues blocked during a pause are restored again on Paperclip 2026.1202.0 and later, and a pause that doesn't finish is reported sooner, with your own fix quoted.

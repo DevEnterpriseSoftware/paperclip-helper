@@ -393,7 +393,8 @@ export async function awaitNextRuns(api, issues, { waitMs = 60_000, pollMs = 3_0
         .sort((a, b) => ts(b.createdAt) - ts(a.createdAt))[0];
       let run = next ?? null;
       const id = run ? run.runId ?? run.id : null;
-      if (run?.status === "failed" && run.errorCode === VALIDATION_FAILED && !run.resultJson) {
+      // The issue's run list trims resultJson to a stop summary (2026.1207.0): the reason is on the run itself.
+      if (run?.status === "failed" && run.errorCode === VALIDATION_FAILED && !validationOf(run)) {
         run = (await api.request("GET", `/api/heartbeat-runs/${id}`).catch(() => null)) ?? run;
       }
       let adapterStarted = false;

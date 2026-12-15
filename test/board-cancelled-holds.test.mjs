@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { minutesAgo, setup } from "./helpers.mjs";
 import { ids, uuid } from "./fake-paperclip.mjs";
 import { createWatchdog } from "../src/watchdog.mjs";
-import { boardCancelled, defaultOutcome } from "../src/release.mjs";
+import { boardCancelled, defaultOutcome, holdFacts } from "../src/release.mjs";
 
 const CAUSE = "legacy_execution_requires_reconciliation";
 const MIN = 60_000;
@@ -38,7 +38,15 @@ function cancelledHold(e, { endedMin = 5, by = "user", saved = 0, assignee = nul
     id: runId, companyId: ids.company, agentId: owner.id, status: "cancelled", errorCode: "cancelled", error: "Cancelled by a board operator",
     runtimeMode: "legacy", createdAt: new Date(finished - 81 * MIN).toISOString(), startedAt: new Date(finished - 80 * MIN).toISOString(), finishedAt: new Date(finished).toISOString(),
     processPid: 2147483646, processGroupId: null, usageJson: { inputTokens: 90_000, outputTokens: 6_000 },
-    resultJson: by ? { cancelledByActorType: by, cancelledByUserId: ids.user } : null,
+    // As GET /api/heartbeat-runs/:id has it on 2026.1207.0; the issue's run list trims this
+    // to the stop and timeout summary (the fake's listedRun) and withholds the error.
+    resultJson: by
+      ? {
+        stopReason: "cancelled", timeoutFired: false, timeoutSource: null, timeoutConfigured: false, effectiveTimeoutSec: null,
+        executionCancellation: { state: "requested" },
+        cancelledByActorType: by, cancelledByUserId: ids.user, cancellation: { initiator: { type: by } },
+      }
+      : null,
     contextSnapshot: { issueId: issue.id, wakeReason: "issue_commented" },
   };
   e.db.heartbeatRuns.push(run);
@@ -76,6 +84,26 @@ test("boardCancelled: the board's cancel, stamped on the run, and nothing else",
   assert.equal(boardCancelled(facts({ detailRead: false, resultJson: { cancelledByActorType: "user" } })), false);
   assert.equal(boardCancelled(facts({ resultJson: { cancelledByActorType: "user" }, contextSnapshot: { issueId: "i2" } })), false, "another issue's run");
   assert.equal(boardCancelled(facts({ resultJson: { cancelledByActorType: "user" } }, { cause: "other" })), false);
+});
+
+test("holdFacts: the run's own error and result win over the issue's run list, which withholds them", async (t) => {
+  const e = await env(t);
+  const { issue, run } = cancelledHold(e, { endedMin: 10 });
+  // The list's own row keys still come through.
+  const lease = { status: "released", releasedAt: run.finishedAt, cleanupStatus: "done" };
+  Object.assign(e.db.issueRuns[issue.id][0], { contextIssueId: issue.id, environmentLease: lease });
+  const listed = await e.ctx.api.request("GET", `/api/issues/${issue.id}/runs`);
+  assert.equal(listed[0].error, null, "the fake's run list withholds the error, as Paperclip's does");
+  assert.equal(listed[0].resultJson.cancelledByActorType, undefined, "and trims the result");
+
+  const facts = await holdFacts(e.ctx.api, issue.id);
+  assert.equal(facts.run.error, "Cancelled by a board operator");
+  assert.equal(facts.run.resultJson.cancelledByActorType, "user");
+  assert.equal(facts.run.resultJson.cancellation.initiator.type, "user");
+  assert.equal(facts.run.contextIssueId, issue.id);
+  assert.deepEqual(facts.run.environmentLease, lease);
+  assert.equal(facts.run.detailRead, true);
+  assert.equal(boardCancelled(facts), true);
 });
 
 test("a hold behind a run the board cancelled (here one the watchdog reported left running) is released once, its actions unverified, and the assignee woken", async (t) => {

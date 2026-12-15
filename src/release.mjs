@@ -178,6 +178,17 @@ export const ranText = (run) => {
   return !ms ? "never started" : `ran ${(ms / 1000).toFixed(1)} s`;
 };
 
+// One run from the issue's run list and from GET /api/heartbeat-runs/:id. The run itself is
+// the record: the list withholds its error text (error: null) and trims resultJson to a
+// stop and timeout summary (seen on 2026.1207.0: no cancelledByActorType, no cancellation),
+// so every value the run itself has wins, and the list only fills what it leaves out
+// (the list's own row keys: contextIssueId, environmentLease, say).
+export function mergeRun(listed, detail) {
+  const merged = { ...(listed ?? {}) };
+  for (const [k, v] of Object.entries(detail ?? {})) if (v != null || !(k in merged)) merged[k] = v;
+  return merged;
+}
+
 // Everything a release decision needs, for one issue. Null when it isn't held.
 export async function holdFacts(api, issueRef) {
   const id = encodeURIComponent(issueRef);
@@ -189,7 +200,7 @@ export async function holdFacts(api, issueRef) {
   const listed = hold.runId ? list.find((r) => (r.runId ?? r.id) === hold.runId) ?? null : null;
   // The issue's run list has no process ids; the run itself does.
   const detail = hold.runId ? await api.request("GET", `/api/heartbeat-runs/${hold.runId}`).catch(() => null) : null;
-  const run = listed || detail ? { ...(detail ?? {}), ...(listed ?? {}), processPid: detail?.processPid ?? null, processGroupId: detail?.processGroupId ?? null, detailRead: Boolean(detail) } : null;
+  const run = listed || detail ? { ...mergeRun(listed, detail), processPid: detail?.processPid ?? null, processGroupId: detail?.processGroupId ?? null, detailRead: Boolean(detail) } : null;
   // A run that looks unstarted: its events must agree (null when they couldn't be read).
   if (run && detail && looksUnstarted(detail)) {
     const events = await api.request("GET", `/api/heartbeat-runs/${hold.runId}/events?limit=200`).catch(() => null);

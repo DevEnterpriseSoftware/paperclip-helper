@@ -410,8 +410,10 @@ test("release --apply reconciles the held run and delivers the saved messages", 
 test("release refuses a still-running run, a bad outcome, and an issue without a hold", async (t) => {
   const env = await setup();
   t.after(env.close);
-  const { issue } = heldIssue(env);
+  const { issue, runId } = heldIssue(env);
+  // Still running, as both the issue's run list and the run itself say.
   env.db.issueRuns[issue.id][0].status = "running";
+  env.db.heartbeatRuns.find((r) => r.id === runId).status = "running";
   await assert.rejects(cmd.release(env.ctx, "ACM-52", { apply: true }), /Not releasing: the run is still running/);
   await assert.rejects(cmd.release(env.ctx, "ACM-52", { outcome: "maybe" }), /--outcome must be one of/);
   await assert.rejects(cmd.release(env.ctx, undefined), /usage: pch release/);
