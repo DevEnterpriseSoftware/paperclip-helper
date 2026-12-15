@@ -370,9 +370,10 @@ export const EXHAUSTED = "unchanged_source_state_exhausted";
 // (or a change request to in progress) is blocked again at once while the agent's last run
 // is a repair whose attempts are spent (see the restore guard); a review stage or another
 // owner is a path Paperclip's recovery leaves alone.
-const LEFT_TO_BOARD =
+const leftToBoard = (who) =>
   "Left to you: a plain move to todo is blocked again at once while the agent's last run is a disposition repair whose attempts are spent. " +
-  "Move it to in review if its work is done, or reassign it, with a comment.";
+  `Move it to in review if its work is done, or reassign it, with a comment; or, once you've looked, \`pch recover ${who} --apply\` restores Paperclip's escalation as the board ` +
+  "(its Decisions page offers no action for it), and Paperclip starts the agent's run.";
 export function dispositionEscalation(action) {
   if (!action || action.ownerType !== "board" || action.kind !== "deliberate_wait_without_target") return false;
   if (action.wakePolicy?.type !== "board_escalation") return false;
@@ -1414,7 +1415,7 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
       await noteToBoard(
         companyId,
         `${who}: the agent's run after the CI report (run ${rep.run}) ended in Paperclip's disposition repair again (\`${code}\`), after the watchdog restored normal execution once. ` +
-          LEFT_TO_BOARD,
+          leftToBoard(who),
         { issue: who, run: rep.run, code },
       );
       return;
@@ -1452,7 +1453,7 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
       await noteToBoard(
         companyId,
         `${who}: the agent's run after the CI report (run ${rep.run}) ended in Paperclip's disposition repair (\`${code}\`), and Paperclip refused the watchdog's restore (${err.message}). ` +
-          LEFT_TO_BOARD,
+          leftToBoard(who),
         { issue: who, run: rep.run, code },
       );
       return;
@@ -1546,7 +1547,7 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
       await noteToBoard(
         companyId,
         `${who}: Paperclip blocked it for you again after its disposition repair ran out (\`${EXHAUSTED}\`), less than a day after the watchdog restored normal execution once. ` +
-          `The agent's runs keep ending without a next step Paperclip can see. Look at what the agent last said. ${LEFT_TO_BOARD}`,
+          `The agent's runs keep ending without a next step Paperclip can see. Look at what the agent last said. ${leftToBoard(who)}`,
         { issue: who, code: EXHAUSTED },
       );
       return true;
@@ -1579,7 +1580,7 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
       await noteToBoard(
         companyId,
         `${who}: Paperclip blocked it for you after its disposition repair ran out (\`${EXHAUSTED}\`), and refused the watchdog's restore (${err.message}). ` +
-          LEFT_TO_BOARD,
+          leftToBoard(who),
         { issue: who, code: EXHAUSTED },
       );
       return true;

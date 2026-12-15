@@ -182,6 +182,7 @@ async function main() {
     comment: () => cmd.comment(ctx, a.issue, a.text),
     answer: () => cmd.answer(ctx, a.issue, a.card, a.text),
     release: () => cmd.release(ctx, a.issue, o),
+    recover: () => cmd.recover(ctx, a.issue, o),
     workspace: () => cmd.workspace(ctx, a.issue, o),
     worktrees: () => cmd.worktrees(ctx, { ...o, given }),
     costs: () => cmd.costs(ctx, { ...o, given }),

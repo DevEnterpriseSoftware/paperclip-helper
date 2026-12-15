@@ -51,7 +51,9 @@
 //    watchdog comments, or delivers the saved messages if there are any. An issue
 //    Paperclip blocked because its disposition repair ran out of attempts
 //    (unchanged_source_state_exhausted) is restored once by 11's restoreEscalation,
-//    with its PR's CI state. Any other kind of recovery action is only reported.
+//    with its PR's CI state; one it leaves (a card or blocker still waiting, another
+//    reason) is told to the board once with `pch recover ISSUE --apply`, since Paperclip's
+//    Decisions page offers no action for it. Any other kind of recovery action is only reported.
 //
 // 7. Holds Paperclip can never release by itself. A run that stopped without a
 //    process id or stop record Paperclip can check (cut off at a hand-off, or an
@@ -270,6 +272,14 @@
 //    clears it and the board's Retry waits for good. Once it has stood 10 minutes, with
 //    the run the assignee's, nothing else running and no review pending, it is released
 //    as not performed, once per run; anything else is told to the board.
+//    A run the board cancelled from its page ("Cancelled by a board operator", stamped
+//    cancelledByActorType "user") holds the issue the same way though it did work. With
+//    WATCHDOG_BOARD_CANCELLED_HOLDS on, once it ended a stall window ago and it is the
+//    assignee's run, the hold is released as mixed (unverified) and the agent woken to
+//    check its branch. The run's own record (GET /api/heartbeat-runs/:id) decides: the
+//    issue's run list withholds the error and trims the result (release.mjs mergeRun).
+//    Any plain release restores, with the hold, an escalated disposition repair active
+//    beside it (release.mjs restoreEscalationAfterRelease), as the board would.
 //
 // 23. Issues back at your approval stage after your merge (merged-approvals.mjs). The
 //    relay approves the issue whose approval waits on you when you merge its PR. An
@@ -283,6 +293,20 @@
 //    approved as your merge would have been, once per hand-off, when it was handed back
 //    after the merge and that hand-off doesn't say there is more to do, or, waiting on
 //    you before the merge, its hand-off says the merge completes it. Else logged once.
+//
+// 24. Runs left running with a lost process after Paperclip restarted (detached-runs.mjs).
+//    Paperclip keeps a run whose child it can't prove stopped `running` for good
+//    (process_detached), holding its issue and its agent's queued runs. With
+//    WATCHDOG_DETACHED_RUNS on, ten minutes after Paperclip's restart (an hour when the
+//    process is still alive) the board is told once per run, with its page. With
+//    WATCHDOG_CANCEL_DETACHED_RUNS on (off by default), the watchdog cancels such a run
+//    itself when this host's restart provably ended its processes: the helper saw the
+//    kernel's boot id change (host-boot.mjs, kept in the state file), Paperclip restarted
+//    after the helper last saw the old boot, Paperclip's reason is
+//    different_process_space, and the run's controlling process started before that last
+//    look. Logged with both boot ids and the times, listed in `pch status`, told to the
+//    board; 22 then releases the hold the cancel leaves. Once per run; a refused cancel is
+//    told and not retried; anything unproven is reported as before.
 //
 // The loop breaker (wake-guard.mjs). Every nudge, release and re-send of saved messages asks first: once the
 // watchdog has woken the same issue twice within 30 minutes and nothing has moved on
@@ -314,6 +338,7 @@ import { findIdentifiers } from "./identifiers.mjs";
 import { createResumeSweep, PARTICIPANT_RECOVERY_CAUSE, reviewParticipantOf } from "./resume.mjs";
 import { createStuckPauseCheck } from "./stuck-pauses.mjs";
 import { createDetachedRunCheck } from "./detached-runs.mjs";
+import { createHostBoot } from "./host-boot.mjs";
 import { createPausedHoldCheck, pausedHoldSteps, pausedHoldWhy } from "./paused-holds.mjs";
 import { createUnstartedHoldCheck } from "./unstarted-holds.mjs";
 import { noteToBoard } from "./board-note.mjs";
@@ -387,6 +412,8 @@ const record = {
   unstartedFollowUp: (issue, runId) => `unstarted-follow-up:${issue.id}:${runId}`, // after such a release with nothing delivered: { at, companyId, issueId, assigneeId }
   unstartedHandOn: (issue, runId) => `unstarted-hand-on:${issue.id}:${runId}`, // after a hand-on release: { at, companyId, issueId, holdAgentId, targetId, kind }
   detachedRun: (runId) => `detached-run:${runId}`, // a run left running with a lost process, told to the board once: { count, at, companyId }
+  detachedCancel: (runId) => `detached-cancel:${runId}`, // such a run cancelled after a proven host restart, once: { count, at, companyId, failed? }
+  hostBootMismatch: (bootId) => `host-boot-mismatch:${bootId}`, // Paperclip didn't restart with this host's boot: warned once per boot
   paperclipStart: () => "paperclip-start", // when Paperclip's process last started (GET /api/health): { count, at, startedAt }
   readyToQueue: (issue, pr) => `ready:${issue.id}:${pr.repo}#${pr.number}:${pr.sha}`, // the board's note that a PR is ready to queue
 };
@@ -401,7 +428,7 @@ export function createWatchdog(outerCtx, state, deps = {}) {
   const stats = {
     ticks: 0, lastTickAt: null, lastTickMs: null, nudges: 0, heals: 0, stuck: 0, retries: 0, releases: 0, deadLinks: 0, questions: 0,
     ciReports: 0, ciReruns: 0, ciBackstops: 0, ciBackstopsPulled: 0, ciBackstopsRaised: 0, selfWakes: 0, returned: 0, resumed: 0, limitPauses: 0, limitResumes: 0, reopened: 0, wipes: 0, pausedHolds: 0,
-    runnerProblems: 0, readyNotes: 0, worktreeLinkNotes: 0, unstartedHolds: 0, suppressedRepairs: 0, ciLoopsRestored: 0, stuckPauses: 0, mergedApprovals: 0, pausedAddressees: 0, detachedRuns: 0, boardCancelledHolds: 0, lastError: null,
+    runnerProblems: 0, readyNotes: 0, worktreeLinkNotes: 0, unstartedHolds: 0, suppressedRepairs: 0, ciLoopsRestored: 0, stuckPauses: 0, mergedApprovals: 0, pausedAddressees: 0, detachedRuns: 0, detachedCancels: 0, detachedCancelled: [], boardCancelledHolds: 0, lastError: null,
     // The last tick's requests, how many were answered from what the tick had already
     // read, its slowest checks and its slowest kinds of request (for `pch status`).
     lastTick: null,
@@ -423,7 +450,13 @@ export function createWatchdog(outerCtx, state, deps = {}) {
   // 15, a pause that doesn't finish (stuck-pauses.mjs): any pause but the usage-limit check's own.
   const stuckPauses = createStuckPauseCheck({ ctx, records, state, stats, dryRunSeen, record, noteToBoard: (companyId, text, extra) => noteToBoard(ctx, companyId, text, extra) });
   // 24. Runs left running with a lost process after Paperclip restarted (detached-runs.mjs).
-  const detachedRuns = createDetachedRunCheck({ ctx, records, state, stats, dryRunSeen, record, agentFor: (id, agents) => agentFor(id, agents), noteToBoard: (companyId, text, extra) => noteToBoard(ctx, companyId, text, extra) });
+  // This host's kernel boot id, each check: 24's proof that a restart of this host ended a run (host-boot.mjs).
+  const hostBoot = createHostBoot({ ctx, records, state });
+  let boot = null;
+  const detachedRuns = createDetachedRunCheck({
+    ctx, records, state, stats, dryRunSeen, record, agentFor: (id, agents) => agentFor(id, agents), noteToBoard: (companyId, text, extra) => noteToBoard(ctx, companyId, text, extra),
+    hostBoot: () => boot,
+  });
   const wakeGuard = createWakeGuard({ ctx, records, state, noteToBoard: (companyId, text, extra) => noteToBoard(ctx, companyId, text, extra) });
   // One log line per issue, rule and decision, for the watchdog's skips (this process).
   const decided = new Set();
@@ -800,6 +833,19 @@ export function createWatchdog(outerCtx, state, deps = {}) {
       if (records.has(key)) return;
       records.set(key, { count: 1, at: now() });
       state.touch();
+      // A disposition repair escalated to the board: its Decisions entry offers only "Open task"
+      // and the issue has no Retry, so the board is told how to restore it (`pch recover`).
+      if (action.kind === "deliberate_wait_without_target" && action.ownerType === "board") {
+        const reason = action.wakePolicy?.reason ?? action.evidence?.terminalReason ?? "disposition repair escalated";
+        await noteToBoard(
+          ctx,
+          companyId,
+          `Paperclip blocked ${who} for you after its disposition repair ran out (\`${reason}\`), and its Decisions page offers no action for it. ` +
+            "The watchdog leaves it to you: something still waits on someone (a question card, a blocker, its owner or budget), and `pch why " + who + "` says what. " +
+            `Once that is settled, \`pch recover ${who} --apply\` restores it as the board, and Paperclip starts the agent's run.`,
+          { issue: who, kind: action.kind, reason },
+        );
+      }
       log.warn("watchdog: Paperclip's recovery parked the issue and it needs a board decision", {
         issue: who,
         kind: action.kind ?? action.cause ?? null,
@@ -1757,6 +1803,7 @@ export function createWatchdog(outerCtx, state, deps = {}) {
     reads.begin();
     try {
       const { companyIds = [] } = await ctx.identity();
+      boot = hostBoot.observe();
       resumes.startTick();
       for (const companyId of companyIds) {
         if (unreachable) break;
@@ -1824,6 +1871,7 @@ export function createWatchdog(outerCtx, state, deps = {}) {
         routeQuestions: config.watchdogRouteQuestions,
         pausedAddresseeCards: config.watchdogRouteQuestions && config.watchdogPausedAddresseeCards,
         detachedRuns: config.watchdogDetachedRuns,
+        cancelDetachedRuns: config.watchdogDetachedRuns && config.watchdogCancelDetachedRuns,
         boardCancelledHolds: config.watchdogReleaseHolds && config.watchdogBoardCancelledHolds,
         stuckPauseFix: Boolean(config.watchdogStuckPauseFix),
         approveMerged: config.watchdogApproveMerged ? (mergedApprovals ? true : "off: needs a GitHub token and GITHUB_OWNER_LOGIN") : false,

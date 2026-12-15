@@ -21,7 +21,7 @@
 // settle by itself.
 
 import { activeOn, TERMINAL_RUN } from "./util.mjs";
-import { isBackstop } from "./ci-runs.mjs";
+import { dispositionEscalation, EXHAUSTED, isBackstop } from "./ci-runs.mjs";
 
 export const RECONCILIATION_CAUSE = "legacy_execution_requires_reconciliation";
 export const RELEASE_OUTCOMES = ["mixed", "completed", "not_performed"];
@@ -667,15 +667,53 @@ async function resolveRun(api, id, facts, { actionOutcome, note, signature }) {
   return resolved;
 }
 
+// Paperclip's escalation of a disposition repair that ran out (ci-runs.mjs dispositionEscalation),
+// active on an issue that was also held. Paperclip builds the hold from a reconciliation
+// action even once that action is resolved, so the two can stand together, and the
+// escalation's entry on the Decisions page offers only "Open task". Once the hold is released
+// and the issue is in todo, it is restored as the board does it through the API (outcome
+// restored, the issue to todo), after which Paperclip starts the assignee's run.
+// { escalation: "restored" | "refused" | "left", actionId, error? }, or null when there is none.
+async function restoreEscalationAfterRelease(api, id, { signature = "" } = {}) {
+  const listed = await api.request("GET", `/api/issues/${id}/recovery-actions`).catch(() => null);
+  const action = listed?.active ?? null;
+  if (!dispositionEscalation(action)) return null;
+  const now = await api.request("GET", `/api/issues/${id}`).catch(() => null);
+  if (!now || now.executionBlocker || now.status !== "todo") return { escalation: "left", actionId: action.id };
+  try {
+    await api.request("POST", `/api/issues/${id}/recovery-actions/resolve`, {
+      actionId: action.id,
+      outcome: "restored",
+      sourceIssueStatus: "todo",
+      resolutionNote: `Paperclip's disposition repair ran out (${EXHAUSTED}) while the issue was held: restored with the release of the hold, as the board would.${signature}`,
+    });
+    return { escalation: "restored", actionId: action.id };
+  } catch (err) {
+    return { escalation: "refused", actionId: action.id, error: err.message };
+  }
+}
+
 // The plain release. With the CI backstop on the held issue (heldBackstop; `backstop`
 // to name another, null for none), the issue goes back in progress with it before the
-// saved messages are delivered: { backstop: "restored" | "kept" } in the answer.
+// saved messages are delivered: { backstop: "restored" | "kept" } in the answer. An
+// escalated disposition repair also active on the issue is restored with it
+// (restoreEscalationAfterRelease): { escalation } in the answer.
 export async function releaseHold(api, facts, { actionOutcome = defaultOutcome(facts), note, signature = "", backstop = heldBackstop(facts) } = {}) {
   const { issue, hold } = facts;
   const id = encodeURIComponent(issue.id ?? issue.identifier);
   await resolveRun(api, id, facts, { actionOutcome, note, signature });
+  const escalation = await restoreEscalationAfterRelease(api, id, { signature });
   const restored = backstop ? await restoreBackstop(api, id, backstop, hold.agentId).catch(() => null) : null;
-  return { ...(await deliverAfterRelease(api, id)), ...(restored ? { backstop: restored } : {}) };
+  return { ...(await deliverAfterRelease(api, id)), ...(restored ? { backstop: restored } : {}), ...(escalation ? { escalation } : {}) };
+}
+
+// The words for what became of such an escalation, for a note or the command's output;
+// "" when there was none.
+export function escalationText(escalation, who) {
+  if (!escalation) return "";
+  if (escalation.escalation === "restored") return `Paperclip's escalation after its disposition repair ran out (\`${EXHAUSTED}\`) was restored with it.`;
+  const why = escalation.escalation === "refused" ? `Paperclip refused its restore (${escalation.error})` : "the issue wasn't in todo after the release";
+  return `Paperclip's escalation after its disposition repair ran out (\`${EXHAUSTED}\`) is still active (${why}): \`pch recover ${who} --apply\` restores it once you've looked.`;
 }
 
 // The rebuilt review (heldReviewRoute "rebuild"), for one still in review with nothing

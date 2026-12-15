@@ -426,6 +426,37 @@ export async function startFake({ db = emptyDb(), allowedHosts = null } = {}) {
     if ((m = p.match(/^\/api\/heartbeat-runs\/([^/]+)\/events$/))) {
       return send(200, db.runEvents[m[1]] ?? []);
     }
+    // Like Paperclip's POST /api/heartbeat-runs/:id/cancel (routes/agents.ts, 2026.1207.0): board
+    // only; the run ends cancelled, stamped as the board's ("Cancelled by a board operator",
+    // resultJson.cancelledByActorType "user"). With db.holdOnBoardCancel, the run's issue is then
+    // held for reconciliation behind it, as Paperclip holds an issue behind a cancelled run that executed.
+    if ((m = p.match(/^\/api\/heartbeat-runs\/([^/]+)\/cancel$/)) && req.method === "POST") {
+      if (!who?.userId) return send(403, { error: "Board access required" });
+      const run = db.heartbeatRuns.find((r) => r.id === m[1]);
+      if (!run) return send(404, { error: "Heartbeat run not found" });
+      db.runCancels = [...(db.runCancels ?? []), { runId: run.id, body: body ?? null }];
+      if (["queued", "running", "scheduled_retry"].includes(run.status)) {
+        const at = new Date(db.now?.() ?? Date.now()).toISOString();
+        Object.assign(run, {
+          status: "cancelled", errorCode: "cancelled", error: "Cancelled by a board operator", finishedAt: at, updatedAt: at,
+          resultJson: { ...(run.resultJson ?? {}), cancelledByActorType: "user", cancelledByUserId: who.userId },
+        });
+        for (const list of Object.values(db.issueRuns)) {
+          for (const r of list) if ((r.runId ?? r.id) === run.id) Object.assign(r, { status: "cancelled", errorCode: "cancelled", finishedAt: at });
+        }
+        const issue = db.holdOnBoardCancel && db.issues.find((i) => i.id === run.contextSnapshot?.issueId);
+        if (issue) {
+          const actionId = uuid();
+          issue.executionBlocker = {
+            recoveryActionId: actionId, runId: run.id, agentId: run.agentId, cause: "legacy_execution_requires_reconciliation", runStatus: "cancelled",
+            runError: "Cancelled by a board operator", canContinue: false, canRetry: false, savedMessageCount: 0,
+          };
+          issue.status = "blocked";
+          db.recoveryActions[issue.id] = { id: actionId, kind: "active_run_watchdog", cause: "legacy_execution_requires_reconciliation", status: "active", ownerType: "board", sourceRunId: run.id };
+        }
+      }
+      return send(200, run);
+    }
 
     // ---- agents
     // Like Paperclip's POST /api/agents/:id/pause and /resume (routes/agents.ts): a board
@@ -814,6 +845,20 @@ export async function startFake({ db = emptyDb(), allowedHosts = null } = {}) {
       if (rest === "/recovery-actions/resolve" && req.method === "POST") {
         // Paperclip: the board's reconciliation of a held run releases the hold.
         const hold = issue.executionBlocker;
+        // The active recovery action when it isn't the hold's (a disposition repair escalated to
+        // the board, say): resolved, the issue moved to sourceIssueStatus, and with "restored"
+        // Paperclip starts the assignee's run (seen on 2026.1207.0, the board's own resolve).
+        const active = db.recoveryActions[issue.id];
+        if (active && active.id === body?.actionId && (!hold || hold.recoveryActionId !== body.actionId)) {
+          if (!body.outcome || !body.sourceIssueStatus) return send(400, { error: "Validation error" });
+          db.resolutions = [...(db.resolutions ?? []), { issueId: issue.id, body }];
+          db.recoveryActionHistory[issue.id] = [{ ...active, status: body.outcome === "cancelled" ? "cancelled" : "resolved", outcome: body.outcome }, ...(db.recoveryActionHistory[issue.id] ?? [])];
+          db.recoveryActions[issue.id] = null;
+          issue.status = body.sourceIssueStatus;
+          issue.updatedAt = new Date().toISOString();
+          if (body.outcome === "restored" && !issue.executionBlocker) wakeAssignee(issue, "issue_recovery_restored");
+          return send(200, { issue, replayed: false });
+        }
         const r = body?.executionReconciliation;
         if (!body?.outcome || !body.sourceIssueStatus || (r && (r.providerStopped !== true || !r.runId || (r.outcomeEvidence ?? "").length < 20))) {
           return send(400, { error: "Validation error" });

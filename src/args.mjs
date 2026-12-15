@@ -38,6 +38,7 @@ export const SPECS = {
     // No default: a run that never started is "not_performed", any other "mixed" (release.mjs).
     options: { apply: "boolean", outcome: { type: "string", choices: ["mixed", "completed", "not_performed"] } },
   },
+  recover: { usage: "recover ISSUE [--apply]", args: ["issue"], options: { apply: "boolean" } },
   workspace: { usage: "workspace ISSUE [--apply]", args: ["issue"], options: { apply: "boolean" } },
   worktrees: {
     usage: "worktrees [--apply] [--min-days N] [--include-untracked] [--include-unmerged] [--verbose] | worktrees --links [--retry]",

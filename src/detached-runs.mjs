@@ -20,9 +20,27 @@
 // .processStartedAt) and the run's updatedAt (when Paperclip marked it), the
 // board is told once per run, in one note per company and tick: each run's page, its
 // agent and issue, Paperclip's message, and the queued runs of the same agent waiting
-// behind it. Cancelling a run is the board's decision, never the watchdog's. Once the
-// board has cancelled one, the hold Paperclip puts on its issue is released by 22
-// (unstarted-holds.mjs, a run the board cancelled) and the agent woken.
+// behind it. Once the board has cancelled one, the hold Paperclip puts on its issue is
+// released by 22 (unstarted-holds.mjs, a run the board cancelled) and the agent woken.
+//
+// With WATCHDOG_CANCEL_DETACHED_RUNS on, the watchdog cancels such a run itself, but only
+// one whose processes provably ended with a restart of this host (hostRestartProof), and
+// only once it is due as above. Everything else is still the board's. The proof:
+//   - the helper saw the kernel's boot id change (host-boot.mjs), and last saw the old boot
+//     at `previous.lastSeenAt`;
+//   - Paperclip started after that moment: a kernel restart restarts Paperclip, so one that
+//     didn't restart doesn't share this kernel (a helper on another machine, or a Docker VM
+//     restarted alone), and then nothing is cancelled;
+//   - Paperclip can't prove the run's process stopped because the process space changed
+//     ("cannot prove child pid N stopped (different_process_space)": hostname, kernel boot or
+//     pid namespace, services/owner-proof.ts), not for any other reason;
+//   - the run's controlling process (controllerProcess.processStartedAt, the Paperclip process
+//     that started it) and its child, when the run records the child's start, started no later
+//     than the helper's last look at the old boot. So they ran under the old boot, and every
+//     process of that boot is gone.
+// The cancel is Paperclip's own board cancel (POST /api/heartbeat-runs/:id/cancel), stamped
+// "Cancelled by a board operator", so 22 then releases the issue's hold as it would after
+// yours. Once per run; a refused cancel is told to the board and not tried again.
 
 import { ts } from "./util.mjs";
 
@@ -33,6 +51,10 @@ export const DETACHED_SETTLE_MS = 10 * 60_000;
 // unless the pid now belongs to something else. It is told only after an hour.
 export const ALIVE_SETTLE_MS = 60 * 60_000;
 const CANNOT_PROVE = /cannot prove/i;
+// Paperclip's reason when the run's process space (hostname, kernel boot, pid namespace) changed.
+const PROCESS_SPACE_CHANGED = /cannot prove child pid \d+ stopped \(different_process_space\)/;
+const MAX_CANCELS_KEPT = 10;
+const day = (ms) => new Date(ms).toISOString().slice(0, 16).replace("T", " ");
 const DAY_MS = 24 * 60 * 60_000;
 // Paperclip's run list, newest first: a detached run started before the restart, so it is
 // among the latest few hundred while it matters (the list is shared with 16's read).
@@ -48,7 +70,32 @@ const issueIdOf = (run) => run?.contextSnapshot?.issueId ?? run?.issueId ?? null
 
 export const detachedRun = (run) => run?.status === "running" && run.errorCode === DETACHED_CODE;
 
-export function createDetachedRunCheck({ ctx, records, state, stats, dryRunSeen, record, agentFor, noteToBoard }) {
+// Whether this run's processes provably ended with a restart of this host (see the top).
+// `run`: GET /api/heartbeat-runs/:id; `boot`: host-boot.mjs's record; `paperclipStartedAt`:
+// GET /api/health serverInfo.processStartedAt (ms). { proven, why, sameKernel, ...evidence }.
+export function hostRestartProof({ run, boot, paperclipStartedAt }) {
+  const no = (why, extra = {}) => ({ proven: false, why, ...extra });
+  if (!boot?.bootId) return no("this host's kernel boot id can't be read here");
+  if (!boot.previous?.bootId || !ts(boot.previous.lastSeenAt)) return no("the watchdog never saw this host's previous boot (it wasn't running before the restart)");
+  if (!detachedRun(run)) return no(`the run isn't running with ${DETACHED_CODE}`);
+  if (!PROCESS_SPACE_CHANGED.test(String(run.error ?? ""))) return no("Paperclip doesn't say the run's process space changed (different_process_space)");
+  const lastSeen = ts(boot.previous.lastSeenAt);
+  if (!paperclipStartedAt) return no("Paperclip doesn't say when it started");
+  if (paperclipStartedAt <= lastSeen) return no("Paperclip didn't restart when this host did, so they don't share a kernel", { sameKernel: false });
+  const controllerAt = ts(run.controllerProcess?.processStartedAt);
+  if (!controllerAt) return no("the run records no start time for the Paperclip process that controlled it");
+  if (controllerAt > lastSeen) return no("the Paperclip process that controlled the run started after the watchdog last saw the previous boot");
+  const childAt = ts(run.processStartedAt);
+  if (childAt && childAt > lastSeen) return no("the run's process started after the watchdog last saw the previous boot");
+  return {
+    proven: true, why: null, sameKernel: true,
+    oldBootId: boot.previous.bootId, newBootId: boot.bootId, oldBootLastSeenAt: new Date(lastSeen).toISOString(),
+    controllerStartedAt: new Date(controllerAt).toISOString(), paperclipStartedAt: new Date(paperclipStartedAt).toISOString(),
+    controllerBootId: run.controllerBootId ?? run.controllerProcess?.bootId ?? null,
+  };
+}
+
+export function createDetachedRunCheck({ ctx, records, state, stats, dryRunSeen, record, agentFor, noteToBoard, hostBoot = () => null }) {
   const { api, config, log } = ctx;
   const now = () => ctx.now();
 
@@ -94,8 +141,13 @@ export function createDetachedRunCheck({ ctx, records, state, stats, dryRunSeen,
     // be lost without the process restarting: a managed dev server's code reload).
     const since = (r) => Math.max(startedAt ?? 0, ts(r.updatedAt) ?? 0) || ts(r.startedAt);
     const settle = (r) => (CANNOT_PROVE.test(String(r.error ?? "")) ? DETACHED_SETTLE_MS : ALIVE_SETTLE_MS);
-    const due = lost.filter((r) => since(r) && now() - since(r) >= settle(r));
+    let due = lost.filter((r) => since(r) && now() - since(r) >= settle(r));
     if (!due.length) return;
+    if (config.watchdogCancelDetachedRuns) {
+      const cancelled = await cancelProven(companyId, agents, due, startedAt);
+      due = due.filter((r) => !cancelled.has(r.id));
+      if (!due.length) return;
+    }
 
     const issues = new Map();
     const issueOf = async (id) => {
@@ -143,7 +195,9 @@ export function createDetachedRunCheck({ ctx, records, state, stats, dryRunSeen,
     const text =
       `${head}\n\n` +
       `${body.join("\n")}\n\n` +
-      "Cancel each run on its page once you're sure it isn't working any more: the watchdog never cancels a run." + release;
+      (config.watchdogCancelDetachedRuns
+        ? "Cancel each run on its page once you're sure it isn't working any more: the watchdog cancels a run itself only after a restart of this host it can prove, and couldn't prove one for these (the log says why)."
+        : "Cancel each run on its page once you're sure it isn't working any more: the watchdog never cancels a run.") + release;
     const extra = { runs: logged, ...(startedAt ? { paperclipStartedAt: new Date(startedAt).toISOString() } : {}) };
     if (config.dryRun) {
       for (const r of due) dryRunSeen.add(record.detachedRun(r.id));
@@ -156,6 +210,104 @@ export function createDetachedRunCheck({ ctx, records, state, stats, dryRunSeen,
     log.warn("watchdog: runs still running with a lost process after Paperclip restarted", extra);
     await noteToBoard(companyId, text, { runs: due.map((r) => r.id) });
   }
+
+  // The runs among `due` whose processes provably ended with a restart of this host, cancelled.
+  // Returns the ids of the runs it dealt with (cancelled, or told to the board that it couldn't).
+  async function cancelProven(companyId, agents, due, startedAt) {
+    const done = new Set();
+    const boot = hostBoot();
+    const proven = [];
+    for (const r of due) {
+      const run = (await api.request("GET", `/api/heartbeat-runs/${r.id}`).catch(() => null)) ?? r;
+      const proof = hostRestartProof({ run, boot, paperclipStartedAt: startedAt });
+      if (proof.proven) {
+        proven.push({ r: { ...r, ...run }, proof });
+        continue;
+      }
+      if (proof.sameKernel === false && boot?.bootId) {
+        const key = record.hostBootMismatch(boot.bootId);
+        if (!records.has(key)) {
+          records.set(key, { count: 1, at: now(), companyId });
+          state.touch();
+          log.warn("watchdog: Paperclip didn't restart when this host did, so runs left running aren't cancelled: the helper doesn't share Paperclip's kernel", {
+            hostBootId: boot.bootId, previousBootId: boot.previous?.bootId ?? null, previousLastSeenAt: boot.previous?.lastSeenAt ?? null,
+            paperclipStartedAt: startedAt ? new Date(startedAt).toISOString() : null,
+            hint: "Run the helper on the machine Paperclip runs on, or set WATCHDOG_CANCEL_DETACHED_RUNS=false.",
+          });
+        }
+      }
+      log("watchdog: a run left running with a lost process is not cancelled: no proof the host restarted under it", { run: r.id, why: proof.why });
+    }
+    if (!proven.length) return done;
+
+    const issues = new Map();
+    const issueOf = async (id) => {
+      if (!id) return null;
+      if (!issues.has(id)) issues.set(id, await api.request("GET", `/api/issues/${id}`).catch(() => null));
+      return issues.get(id);
+    };
+    const ok = [];
+    for (const { r, proof } of proven) {
+      const owner = agents.get(r.agentId) ?? (await agentFor(r.agentId, agents).catch(() => null));
+      const on = await issueOf(issueIdOf(r));
+      const evidence = { run: r.id, agent: owner?.name ?? r.agentId, issue: on?.identifier ?? issueIdOf(r), ...evidenceOf(proof) };
+      const key = record.detachedCancel(r.id);
+      if (config.dryRun) {
+        dryRunSeen.add(record.detachedRun(r.id));
+        log("watchdog: would cancel a run left running from before this host restarted (dry run)", evidence);
+        done.add(r.id);
+        continue;
+      }
+      // Recorded before the request: never twice, whatever the answer.
+      records.set(key, { count: 1, at: now(), companyId });
+      records.set(record.detachedRun(r.id), { count: 1, at: now(), companyId });
+      state.touch();
+      done.add(r.id);
+      try {
+        await api.request("POST", `/api/heartbeat-runs/${r.id}/cancel`, {});
+      } catch (err) {
+        records.set(key, { count: 1, at: now(), companyId, failed: err.message });
+        log.warn("watchdog: couldn't cancel a run left running from before this host restarted", { ...evidence, error: err.message });
+        await noteToBoard(
+          companyId,
+          `${evidence.issue ?? "An issue"}: the watchdog couldn't cancel ${owner?.name ?? "an agent"}'s run ${short(r.id)}, left running from before this host restarted ` +
+            `(kernel boot ${short(proof.oldBootId)} → ${short(proof.newBootId)}): ${err.message}. Cancel it on its page: ${pageOf(r, await companyPrefix(companyId, issues))}`,
+          { run: r.id, issue: evidence.issue },
+        );
+        continue;
+      }
+      const entry = { ...evidence, cancelledAt: new Date(now()).toISOString() };
+      log("watchdog: cancelled a run left running from before this host restarted", entry);
+      stats.detachedCancels = (stats.detachedCancels ?? 0) + 1;
+      stats.detachedCancelled = [...(stats.detachedCancelled ?? []), entry].slice(-MAX_CANCELS_KEPT);
+      ok.push({ r, owner, on, proof });
+    }
+    if (!ok.length) return done;
+    const prefix = await companyPrefix(companyId, issues);
+    const { proof } = ok[0];
+    const release = config.watchdogReleaseHolds && config.watchdogBoardCancelledHolds
+      ? "The watchdog releases the hold Paperclip puts on each issue after a cancel, and wakes its agent to check the branch."
+      : "Paperclip holds each issue after a cancel: release it with `pch release ISSUE --apply` once you've looked.";
+    const text =
+      `This host restarted (kernel boot ${short(proof.oldBootId)} → ${short(proof.newBootId)}), and Paperclip with it at ${hhmm(ts(proof.paperclipStartedAt))} UTC. ` +
+      `The watchdog cancelled ${ok.length === 1 ? "1 run" : `${ok.length} runs`} left running from before the restart: ` +
+      `${ok.length === 1 ? "its processes" : "their processes"} ended with the old boot.\n\n` +
+      ok.map(({ r, owner, on, proof: p }) =>
+        `- [${owner?.name ?? "An agent"}'s run ${short(r.id)}](${pageOf(r, prefix)}) on ${on?.identifier ?? "an issue"}: ` +
+          `its controlling Paperclip process started ${day(ts(p.controllerStartedAt))} UTC, and the old boot was last seen ${day(ts(p.oldBootLastSeenAt))} UTC.`).join("\n") +
+      `\n\n${release} To keep an agent stopped, pause it.`;
+    await noteToBoard(companyId, text, { runs: ok.map(({ r }) => r.id), cancelled: true });
+    return done;
+  }
+
+  const evidenceOf = (p) => ({
+    oldBootId: p.oldBootId, newBootId: p.newBootId, oldBootLastSeenAt: p.oldBootLastSeenAt, controllerStartedAt: p.controllerStartedAt,
+    paperclipStartedAt: p.paperclipStartedAt, controllerBootId: p.controllerBootId,
+  });
+  const pageOf = (r, prefix = null) => {
+    const base = config.publicUrl || config.paperclipApi;
+    return prefix ? `${base}/${prefix}/agents/${r.agentId}/runs/${r.id}` : `${base}/agents/${r.agentId}/runs/${r.id}`;
+  };
 
   return { check };
 }

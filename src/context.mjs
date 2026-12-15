@@ -17,7 +17,16 @@ export const VERSION = (() => {
 
 const IDENTITY_MAX_AGE_MS = 60 * 60 * 1000;
 
-export function createContext({ env = process.env, fetchImpl, write, now = () => Date.now() } = {}) {
+// The kernel's boot id (Linux; in a container, the host kernel's), or null when it can't be read.
+export function kernelBootId() {
+  try {
+    return fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+export function createContext({ env = process.env, fetchImpl, write, now = () => Date.now(), readBootId = kernelBootId } = {}) {
   const { config, problems } = loadConfig(env);
   config.version = VERSION;
   const log = createLogger({ level: config.logLevel, write });
@@ -56,5 +65,6 @@ export function createContext({ env = process.env, fetchImpl, write, now = () =>
     identity,
     prefixes: () => prefixes,
     now,
+    readBootId,
   };
 }

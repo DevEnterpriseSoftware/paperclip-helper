@@ -360,5 +360,5 @@ test("back in recovery after the one restore: the board is told once and the iss
   assert.equal(env.db.patches.filter((p) => p.issueId === w.issue.id && p.body.status).length, 1, "not restored twice");
   const notes = env.logs.filter((l) => l.msg === "watchdog: a note for the board" && /ended in Paperclip's disposition repair again/.test(l.text));
   assert.equal(notes.length, 1);
-  assert.match(notes[0].text, /^ACM-192: .*run 30498202022.*Left to you: a plain move to todo is blocked again at once .*Move it to in review if its work is done, or reassign it, with a comment\./s);
+  assert.match(notes[0].text, /^ACM-192: .*run 30498202022.*Left to you: a plain move to todo is blocked again at once .*Move it to in review if its work is done, or reassign it, with a comment; or, once you've looked, `pch recover ACM-192 --apply` restores Paperclip's escalation/s);
 });

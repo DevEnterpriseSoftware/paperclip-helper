@@ -18,7 +18,7 @@ export function tempDir() {
 }
 
 // A fake Paperclip, a data directory with a board key, and a context wired to both.
-export async function setup({ env = {}, db, allowedHosts, now } = {}) {
+export async function setup({ env = {}, db, allowedHosts, now, readBootId } = {}) {
   const fake = await startFake({ db, allowedHosts });
   const dataDir = tempDir();
   const token = fake.issueKey();
@@ -36,6 +36,8 @@ export async function setup({ env = {}, db, allowedHosts, now } = {}) {
       },
       write: (line) => logs.push(JSON.parse(line)),
       now,
+      // The kernel's boot id, as this host would give it (host-boot.mjs); none unless a test says.
+      readBootId: readBootId ?? (() => null),
     });
   const ctx = makeCtx();
   const state = createStateStore(ctx.config.stateFile);

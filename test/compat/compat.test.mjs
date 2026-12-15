@@ -60,6 +60,7 @@ const HELPER_ENDPOINTS = [
   ["POST", "/api/companies/{companyId}/cost-events"],
   ["GET", "/api/heartbeat-runs/{runId}"],
   ["GET", "/api/heartbeat-runs/{runId}/events"],
+  ["POST", "/api/heartbeat-runs/{runId}/cancel"],
   ["GET", "/api/agents/{id}"],
   ["PATCH", "/api/agents/{id}"],
   ["GET", "/api/issues/{id}"],

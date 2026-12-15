@@ -205,8 +205,11 @@ export function loadConfig(env = process.env) {
     // was holding for (a run that did work), and wake the assignee.
     watchdogBoardCancelledHolds: bool("WATCHDOG_BOARD_CANCELLED_HOLDS", true),
     // 24: tell the board about runs Paperclip still shows running after a restart, with a
-    // process it lost track of (process_detached). Notes only: runs are never cancelled.
+    // process it lost track of (process_detached).
     watchdogDetachedRuns: bool("WATCHDOG_DETACHED_RUNS", true),
+    // 24: cancel such a run itself, only when this host's restart is proven (detached-runs.mjs
+    // hostRestartProof). Off by default: the helper must share Paperclip's kernel.
+    watchdogCancelDetachedRuns: bool("WATCHDOG_CANCEL_DETACHED_RUNS", false),
     // 23: approve an issue back at your approval stage after you merged its PR.
     watchdogApproveMerged: bool("WATCHDOG_APPROVE_MERGED", true),
     // 10: answer a card asked of the board because the teammate it was for was paused,

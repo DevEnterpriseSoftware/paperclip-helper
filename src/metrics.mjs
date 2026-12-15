@@ -62,6 +62,7 @@ export const COUNTERS = [
   { key: "mergedApprovals", label: "issues approved after their PR merged", minutes: 3, from: (s) => s.watchdog?.mergedApprovals },
   { key: "pausedAddressees", label: "cards for a paused teammate sent back to them", minutes: 5, from: (s) => s.watchdog?.pausedAddressees },
   { key: "detachedRuns", label: "runs left running after a restart reported", minutes: 15, from: (s) => s.watchdog?.detachedRuns },
+  { key: "detachedCancels", label: "runs left running after a host restart cancelled", minutes: 5, from: (s) => s.watchdog?.detachedCancels },
   { key: "stuck", label: "wakes stuck behind a stopped run, reported", from: (s) => s.watchdog?.stuck },
   // cost sync
   { key: "costPosts", label: "run costs posted", from: (s) => s.costSync?.posted },

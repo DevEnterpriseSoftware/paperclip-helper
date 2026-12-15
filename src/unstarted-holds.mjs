@@ -74,7 +74,7 @@
 import { asleep, ts, WATCHDOG_SIGNATURE } from "./util.mjs";
 import { noteToBoard } from "./board-note.mjs";
 import {
-  actsAsUser, boardCancelled, ranMinutes, claimedOnly, handOnRoute, handOnText, heldBackstop, heldReviewRoute, neverStarted, ranWork, releaseHandedOn, releaseHeldReview, releaseHold, releaseProblems,
+  actsAsUser, boardCancelled, escalationText, ranMinutes, claimedOnly, handOnRoute, handOnText, heldBackstop, heldReviewRoute, neverStarted, ranWork, releaseHandedOn, releaseHeldReview, releaseHold, releaseProblems,
   releaseRebuiltReview, reviewPending, unprovable, UPSTREAM_RELEASED_CODES, suppressedRepair, suppressionOf, ranText, SUPPRESSED_REPAIR_SETTLE_MS,
 } from "./release.mjs";
 import { activeOn } from "./util.mjs";
@@ -386,11 +386,13 @@ export function createUnstartedHoldCheck({ ctx, records, state, stats, dryRunSee
         `${ci?.reported ? `. It waited for the CI run the agent was waiting on (${ci.wait.run.id}) to finish, and posted its report behind the hold, so the release wakes the agent once, with the result` : ""}` +
         `${ci?.finished && !ci.reported ? `. It waited for the CI run the agent was waiting on (${ci.wait.run.id}) to finish` : ""}` +
         `${ci?.running ? `. The CI run the agent waits on (${ci.wait.run?.id ?? "unknown"}) is still going: the Helper reports it when it finishes` : ""}` +
-        `${ci?.running && !result.backstop ? ". The backstop couldn't be put back: if the issue is held again, the loop breaker stops it" : ""}. Status now ${result.status}.`,
+        `${ci?.running && !result.backstop ? ". The backstop couldn't be put back: if the issue is held again, the loop breaker stops it" : ""}. Status now ${result.status}.` +
+        `${result.escalation ? ` ${escalationText(result.escalation, who)}` : ""}`,
       {
         ...logExtra, level: "info", released: true, delivered: result.delivered, status: result.status, review: Boolean(result.review), handOn: handOn?.kind ?? null,
         ...(result.backstop ? { backstop: result.backstop } : {}), ...(ci?.finished ? { ciRun: ci.wait.run.id, ciReport: ci.reported } : {}),
         ...(ci?.running ? { ciRun: ci.wait.run?.id ?? null, ciRunning: true } : {}),
+        ...(result.escalation ? { escalation: result.escalation.escalation, escalationAction: result.escalation.actionId } : {}),
       },
     );
     if (!ci?.reported) await wakeGuard.woke(issue, "release (22)");

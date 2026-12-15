@@ -12,9 +12,10 @@ import { loadPrices, priceFor } from "./prices.mjs";
 import { blocked as blockedReport } from "./blocked.mjs";
 import {
   actsAsUser, claimedOnly, continuationText, continuePausedHold, CONVERSATION_ADAPTERS, defaultOutcome, handOnRoute, handOnText, heldReviewRoute, holdFacts,
-  heldBackstop, neverStarted, pausedHold, ranText, releaseHandedOn, releaseHeldReview, releaseHold, releaseProblems, releaseRebuiltReview, RELEASE_OUTCOMES, suppressedRepair, suppressionOf, unprovable,
+  escalationText, heldBackstop, neverStarted, pausedHold, RECONCILIATION_CAUSE, ranText, releaseHandedOn, releaseHeldReview, releaseHold, releaseProblems, releaseRebuiltReview, RELEASE_OUTCOMES, suppressedRepair, suppressionOf, unprovable,
 } from "./release.mjs";
 import { unstartedHoldRemedy } from "./unstarted-holds.mjs";
+import { dispositionEscalation, EXHAUSTED } from "./ci-runs.mjs";
 import {
   clearLink,
   clearProblems,
@@ -59,6 +60,7 @@ Decide and unblock
   answer ISSUE CARD text     answer a question card (CARD: its id, or the start of it)
   release ISSUE [--apply] [--outcome mixed|completed|not_performed]
                              release an execution hold whose run can't prove it stopped
+  recover ISSUE [--apply]    restore a recovery action left to you that Paperclip's UI offers no action for
   workspace ISSUE [--apply]  give an issue linked to a closed (or another issue's) workspace its own
 
 Housekeeping
@@ -437,6 +439,58 @@ export async function release(ctx, identifier, { apply = false, outcome = null }
   else if (result.byPaperclip) out(`Paperclip started the ${result.byPaperclip} saved message(s) itself once the hold was gone.`);
   else if (result.waiting) out(`${result.waiting} saved message(s) are waiting; they start with the next run.`);
   else out(`No saved messages: \`pch comment ${identifier} "..."\` tells the assignee what to do next.`);
+  if (result.escalation) out(escalationText(result.escalation, identifier));
+}
+
+// ---------------------------------------------------------------- recover
+
+// A recovery action Paperclip left to the board that its UI can't act on: its disposition repair
+// that ran out of attempts (deliberate_wait_without_target, board_escalation) shows on the
+// Decisions page with only "Open task", and the issue has no Retry. `--apply` resolves it as the
+// board can through the API (POST /recovery-actions/resolve, outcome restored, the issue to
+// todo), after which Paperclip starts the assignee's run. Not for a hold: `pch release`.
+export async function recover(ctx, identifier, { apply = false } = {}) {
+  if (!identifier) throw new Error("usage: pch recover ISSUE [--apply]");
+  const id = encodeURIComponent(identifier);
+  const issue = await ctx.api.request("GET", `/api/issues/${id}`);
+  const listed = await ctx.api.request("GET", `/api/issues/${id}/recovery-actions`).catch(() => null);
+  const action = listed?.active ?? null;
+  const agent = issue.assigneeAgentId ? await ctx.api.request("GET", `/api/agents/${issue.assigneeAgentId}`).catch(() => null) : null;
+  const who = agent?.name ?? (issue.assigneeUserId ? "a person" : "nobody");
+  out(`${identifier}: ${issue.status}, assigned to ${who}`);
+  if (!action) {
+    out(`  no active recovery action. Nothing to restore; \`pch why ${identifier}\` says what else is going on.`);
+    return;
+  }
+  const reason = action.wakePolicy?.reason ?? action.evidence?.terminalReason ?? null;
+  const attempts = action.attemptCount ?? action.evidence?.sourceAttemptCount ?? null;
+  const owner = action.ownerType === "board" ? "the board's" : action.ownerType === "agent" ? "its agent's" : `${action.ownerType ?? "nobody"}'s`;
+  const detail = [reason, attempts != null ? plural(attempts, "attempt") : null].filter(Boolean).join(", ");
+  out(`Recovery action ${String(action.id).slice(0, 8)}: ${action.kind ?? action.cause ?? "unknown kind"}, ${owner}${detail ? ` (${detail})` : ""}`);
+  if (action.nextAction) out(`  Paperclip: ${action.nextAction}`);
+  if (issue.executionBlocker?.cause === RECONCILIATION_CAUSE && (issue.executionBlocker.recoveryActionId === action.id || action.cause === RECONCILIATION_CAUSE)) {
+    throw new Error(`${identifier} is held for reconciliation: use \`pch release ${identifier}\`. Nothing changed.`);
+  }
+  if (action.ownerType !== "board") throw new Error(`Paperclip's own repair is still running: it isn't the board's yet. Nothing changed.`);
+  if (issue.executionBlocker) out(`  The issue is also held (${issue.executionBlocker.cause ?? "a hold"}): \`pch release ${identifier}\` releases that, and restores this with it.`);
+  if (dispositionEscalation(action)) {
+    out(`  Paperclip blocked it after its disposition repairs ran out (${EXHAUSTED}): the agent's runs ended without a next step it counts. Its Decisions page offers only "Open task".`);
+  }
+  if (!apply) {
+    out("");
+    out(`--apply resolves it as restored and moves the issue to todo: Paperclip then starts ${agent?.name ?? "the assignee"}'s run, as after the board's own restore.`);
+    out("Do it once whatever it waited on is settled (a card answered, a blocker done), and tell the agent the next step if it needs one.");
+    out(`  pch recover ${identifier} --apply`);
+    return;
+  }
+  await ctx.api.request("POST", `/api/issues/${id}/recovery-actions/resolve`, {
+    actionId: action.id,
+    outcome: "restored",
+    sourceIssueStatus: "todo",
+    resolutionNote: `Restored by the board with \`pch recover\`: Paperclip's UI offers no action for this recovery.\n\n${COMMAND_SIGNATURE}`,
+  });
+  const now = await ctx.api.request("GET", `/api/issues/${id}`).catch(() => null);
+  out(`Recovery action ${String(action.id).slice(0, 8)} resolved (restored). ${identifier} is ${now?.status ?? "todo"} now.`);
 }
 
 // ---------------------------------------------------------------- workspace
@@ -1186,8 +1240,18 @@ export async function status(ctx, { clearProblems: clear = false } = {}) {
         counted(w.mergedApprovals, "issue approved after its PR merged", "issues approved after their PR merged"),
         counted(w.pausedAddressees, "card for a paused teammate sent back to them", "cards for a paused teammate sent back to them"),
         counted(w.detachedRuns, "run left running after a restart reported", "runs left running after a restart reported"),
+        counted(w.detachedCancels, "run left running from before a host restart cancelled", "runs left running from before a host restart cancelled"),
       ].filter(Boolean);
       out(`  Since start: ${done.length ? done.join(", ") : "nothing needed doing"}.`);
+      // Each run 24 cancelled after a proven host restart, with its evidence.
+      const utc = (at) => (at ? `${new Date(at).toISOString().slice(0, 16).replace("T", " ")} UTC` : "?");
+      for (const c of Array.isArray(w.detachedCancelled) ? w.detachedCancelled : []) {
+        out(
+          `  Cancelled after a host restart: ${c.agent ?? "an agent"}'s run ${String(c.run ?? "?").slice(0, 8)} on ${c.issue ?? "an issue"} at ${utc(c.cancelledAt)} ` +
+            `(kernel boot ${String(c.oldBootId ?? "?").slice(0, 8)} → ${String(c.newBootId ?? "?").slice(0, 8)}; its controller started ${utc(c.controllerStartedAt)}, ` +
+            `the old boot last seen ${utc(c.oldBootLastSeenAt)}, Paperclip restarted ${utc(c.paperclipStartedAt)}).`,
+        );
+      }
       if (w.stuck) out(`  ${yellow(`${plural(w.stuck, "issue")} stuck behind a deferred wake: see the log.`)}`);
       if (w.lastError) lastError(w.lastError);
     } else {

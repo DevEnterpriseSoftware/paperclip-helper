@@ -263,7 +263,7 @@ function Install-PaperclipHelper {
     'GITHUB_OWNER_LOGIN', 'GITHUB_REPOS', 'ISSUE_PREFIXES', 'RELAY_LINK_PRS', 'RELAY_FIX_CONFLICTS', 'RELAY_MERGE_QUEUE', 'RELAY_REQUEUE_ON_INFRA_DROP', 'RELAY_DONE_WITHOUT_STAGES', 'RELAY_QUIET_NOTES', 'GITHUB_TOKEN', 'GITHUB_TOKEN_FILE', 'GITHUB_TOKEN_HOST_FILE',
     'RELAY_HOST', 'RELAY_PORT', 'RELAY_PATH',
     'WATCHDOG', 'WATCHDOG_INTERVAL_SEC', 'WATCHDOG_STALL_SEC', 'WATCHDOG_MAX_NUDGES', 'WATCHDOG_HEAL_FAILED_FINALIZE',
-    'WATCHDOG_RETRY_DEFERRED', 'WATCHDOG_RELEASE_HOLDS', 'WATCHDOG_KEEP_HOLDS_FOR_CI', 'WATCHDOG_BOARD_CANCELLED_HOLDS', 'WATCHDOG_DETACHED_RUNS', 'WATCHDOG_CLEAR_DEAD_LINKS', 'WATCHDOG_ROUTE_QUESTIONS', 'WATCHDOG_PAUSED_ADDRESSEE_CARDS',
+    'WATCHDOG_RETRY_DEFERRED', 'WATCHDOG_RELEASE_HOLDS', 'WATCHDOG_KEEP_HOLDS_FOR_CI', 'WATCHDOG_BOARD_CANCELLED_HOLDS', 'WATCHDOG_DETACHED_RUNS', 'WATCHDOG_CANCEL_DETACHED_RUNS', 'WATCHDOG_CLEAR_DEAD_LINKS', 'WATCHDOG_ROUTE_QUESTIONS', 'WATCHDOG_PAUSED_ADDRESSEE_CARDS',
     'WATCHDOG_CI_RUNS', 'WATCHDOG_CI_RERUN_JOBS', 'WATCHDOG_CI_RERUN_MAX', 'WATCHDOG_CI_BACKSTOP_MIN', 'WATCHDOG_DELIVER_ANSWERS', 'WATCHDOG_APPROVE_MERGED', 'WATCHDOG_RETURN_ESCALATED_REVIEWS',
     'WATCHDOG_CANCELLED_BLOCKERS', 'WATCHDOG_RESUME_SWEEP', 'WATCHDOG_RESUME_SWEEP_LIMIT', 'WATCHDOG_RESUME_SETTLE_MIN',
     'WATCHDOG_USAGE_LIMIT_PAUSE', 'WATCHDOG_LIMIT_RESUME_GRACE_MIN', 'WATCHDOG_LIMIT_TIME_ZONE', 'WATCHDOG_NOTIFY_ISSUE', 'WATCHDOG_STAGES_WIPE', 'WATCHDOG_REPORT_READY_TO_MERGE', 'WATCHDOG_WORKTREE_LINKS', 'WATCHDOG_SELF_WAKES', 'COST_SYNC', 'COST_SYNC_SINCE')
@@ -604,6 +604,7 @@ $network
   $s.WATCHDOG_KEEP_HOLDS_FOR_CI = Pick 'WATCHDOG_KEEP_HOLDS_FOR_CI' 'false'
   $s.WATCHDOG_BOARD_CANCELLED_HOLDS = Pick 'WATCHDOG_BOARD_CANCELLED_HOLDS' 'true'
   $s.WATCHDOG_DETACHED_RUNS = Pick 'WATCHDOG_DETACHED_RUNS' 'true'
+  $s.WATCHDOG_CANCEL_DETACHED_RUNS = Pick 'WATCHDOG_CANCEL_DETACHED_RUNS' 'false'
   $s.WATCHDOG_CLEAR_DEAD_LINKS = Pick 'WATCHDOG_CLEAR_DEAD_LINKS' 'true'
   $s.WATCHDOG_ROUTE_QUESTIONS = Pick 'WATCHDOG_ROUTE_QUESTIONS' 'true'
   $s.WATCHDOG_PAUSED_ADDRESSEE_CARDS = Pick 'WATCHDOG_PAUSED_ADDRESSEE_CARDS' 'true'
@@ -679,6 +680,9 @@ $network
     Say 'When a plan hits its usage limit (Claude or Codex), every agent on it fails its next run, and Paperclip keeps retrying them.'
     $s.WATCHDOG_USAGE_LIMIT_PAUSE = if (Confirm 'Pause the agents on a plan that hits its usage limit (each once idle) and resume them when it resets?' (Truthy $s.WATCHDOG_USAGE_LIMIT_PAUSE)) { 'true' } else { 'false' }
     if (Truthy $s.WATCHDOG_USAGE_LIMIT_PAUSE) { Set-LimitZone }
+    Say 'After this machine restarts (WSL shut down, say), Paperclip shows the runs it was executing as still'
+    Say 'running until you cancel each, and their agents'' other runs wait behind them.'
+    $s.WATCHDOG_CANCEL_DETACHED_RUNS = if (Confirm 'Cancel such runs when the helper can prove this machine restarted under them (the helper must run on Paperclip''s machine)?' (Truthy $s.WATCHDOG_CANCEL_DETACHED_RUNS)) { 'true' } else { 'false' }
     Say 'Once every reviewer has approved, an issue waits at your approval stage, and nothing says its PR can be queued.'
     $s.WATCHDOG_REPORT_READY_TO_MERGE = if (Confirm 'Tell you once such a PR is clean and green (on the issue; needs the GitHub token)?' (Truthy $s.WATCHDOG_REPORT_READY_TO_MERGE)) { 'true' } else { 'false' }
     Say 'Some things only you can settle: a usage-limit pause, wiped review stages, a merge-queue drop.'

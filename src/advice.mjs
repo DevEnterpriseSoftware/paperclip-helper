@@ -482,6 +482,7 @@ export function advise(facts) {
         steps: [
           comment(`${who}, please continue: <where the PR and its CI stand, and the next step>`),
           `Or move the issue to todo, assigned to ${who}, with that comment (in progress with "changes requested" at your approval stage). Either starts an ordinary run.`,
+          `Or pch recover ${identifier} --apply   (restores Paperclip's escalation as the board, which its Decisions page offers no action for; Paperclip then starts ${who}'s run)`,
         ],
         watchdog: auto,
         autoNote: "The watchdog does this once per escalation, with the issue's PR and the result of its latest CI run; escalated again within a day, it leaves the issue to you.",
