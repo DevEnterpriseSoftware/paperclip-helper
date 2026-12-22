@@ -40,7 +40,8 @@ export async function setup({ env = {}, db, allowedHosts, now, readBootId } = {}
       readBootId: readBootId ?? (() => null),
     });
   const ctx = makeCtx();
-  const state = createStateStore(ctx.config.stateFile);
+  // On the test's own clock, or the store forgets its records once that date is a week past.
+  const state = createStateStore(ctx.config.stateFile, { now });
   return {
     fake,
     db: fake.db,

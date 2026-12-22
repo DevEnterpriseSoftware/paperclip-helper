@@ -61,12 +61,14 @@ test("pch usage counts fresh input the same way", () => {
   assert.deepEqual(tokensOf(legacy, "codex_local"), { input: 100_000, cached: 900_000, output: 1 });
 });
 
-test("the price table matches the published list prices (Anthropic checked 2026-11-09, OpenAI 2026-11-17)", () => {
+test("the price table matches the published list prices (Anthropic checked 2026-12-22, OpenAI 2026-11-17)", () => {
   const p = (m) => {
     const { input, cachedInput, cacheWrite, output } = priceFor(BUILTIN_PRICES, m, "2026-11-17");
     return [input, cachedInput, cacheWrite, output];
   };
   // platform.claude.com/docs/en/about-claude/pricing: input, cache hit, 5m write, output.
+  assert.deepEqual(p("claude-opus-5-6"), [4, 0.2, 5, 20]);
+  assert.deepEqual(p("claude-sonnet-5-6"), [2, 0.1, 2.5, 10]);
   assert.deepEqual(p("claude-opus-5-5"), [4, 0.2, 5, 20]);
   assert.deepEqual(p("claude-sonnet-5-5"), [2, 0.1, 2.5, 10]);
   assert.deepEqual(p("claude-fable-5-2"), [8, 0.2, 10, 40]);

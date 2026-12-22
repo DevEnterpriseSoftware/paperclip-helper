@@ -728,7 +728,7 @@ test("a finished run left unreported brings the backstop forward to a stall wind
   assert.equal(Date.parse(m.nextCheckAt), env.clock.now + 180_000, "one stall window from now");
   assert.ok(Date.parse(m.nextCheckAt) < hoursOut);
   assert.ok(Date.parse(m.timeoutAt) > Date.parse(m.nextCheckAt));
-  assert.ok(m.notes.startsWith(BACKSTOP_MARK) && m.notes.includes(RUN_URL), "still the Helper's backstop for the run");
+  assert.ok(m.notes.startsWith(`${BACKSTOP_MARK} for CI run ${RUN_URL}. `), "still the Helper's backstop for the run");
   assert.notEqual(m.externalRef, "[redacted]");
   assert.deepEqual(pulled.body.executionPolicy.stages, w.stages);
   assert.equal(pulled.body.comment, undefined, "no comment: that would wake the agent");

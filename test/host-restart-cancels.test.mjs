@@ -118,7 +118,7 @@ test("after a proven host restart the run is cancelled once, logged with both bo
 
   // The host restarts. The helper's container comes back with Paperclip: a new process, so a new watchdog.
   const paperclipStart = hostRestart(env, run);
-  const watchdog = createWatchdog(env.ctx, createStateStore(env.ctx.config.stateFile));
+  const watchdog = createWatchdog(env.ctx, createStateStore(env.ctx.config.stateFile, { now: () => env.clock.now }));
   await watchdog.tick();
   assert.ok(env.logs.some((l) => l.msg === "watchdog: this host restarted" && l.before === BOOT_A && l.now === BOOT_B), "the restart is logged");
   assert.equal(cancels(env).length, 0, "within the settle window: nothing yet");

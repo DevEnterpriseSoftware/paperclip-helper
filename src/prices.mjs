@@ -24,7 +24,7 @@
 import fs from "node:fs";
 
 export const BUILTIN_PRICES = {
-  checked: "2026-11-17", // OpenAI; Anthropic last checked 2026-11-09
+  checked: "2026-12-22", // Anthropic; OpenAI last checked 2026-11-17
   sources: {
     openai: "https://developers.openai.com/api/docs/pricing",
     anthropic: "https://platform.claude.com/docs/en/about-claude/pricing",
@@ -69,6 +69,7 @@ export const BUILTIN_PRICES = {
     "claude-mythos-5-1": [{ from: "2026-01-01", input: 10, cachedInput: 0.25, cacheWrite: 12.5, output: 50 }],
     "claude-fable-5": [{ from: "2026-01-01", input: 10, cachedInput: 1, cacheWrite: 12.5, output: 50 }],
     "claude-mythos-5": [{ from: "2026-01-01", input: 10, cachedInput: 1, cacheWrite: 12.5, output: 50 }],
+    "claude-opus-5-6": [{ from: "2026-01-01", input: 4, cachedInput: 0.2, cacheWrite: 5, output: 20 }],
     "claude-opus-5-5": [{ from: "2026-01-01", input: 4, cachedInput: 0.2, cacheWrite: 5, output: 20 }],
     "claude-opus-5": [{ from: "2026-01-01", input: 5, cachedInput: 0.5, cacheWrite: 6.25, output: 25 }],
     "claude-opus-4-8": [{ from: "2025-01-01", input: 5, cachedInput: 0.5, cacheWrite: 6.25, output: 25 }],
@@ -77,6 +78,7 @@ export const BUILTIN_PRICES = {
     "claude-opus-4-5": [{ from: "2025-01-01", input: 5, cachedInput: 0.5, cacheWrite: 6.25, output: 25 }],
     "claude-opus-4-1": [{ from: "2025-01-01", input: 15, cachedInput: 1.5, cacheWrite: 18.75, output: 75 }],
     "claude-opus-4": [{ from: "2025-01-01", input: 15, cachedInput: 1.5, cacheWrite: 18.75, output: 75 }],
+    "claude-sonnet-5-6": [{ from: "2026-01-01", input: 2, cachedInput: 0.1, cacheWrite: 2.5, output: 10 }],
     "claude-sonnet-5-5": [{ from: "2026-01-01", input: 2, cachedInput: 0.1, cacheWrite: 2.5, output: 10 }],
     "claude-sonnet-5": [{ from: "2026-01-01", input: 2, cachedInput: 0.2, cacheWrite: 2.5, output: 10 }],
     "claude-sonnet-4-6": [{ from: "2025-01-01", input: 3, cachedInput: 0.3, cacheWrite: 3.75, output: 15 }],

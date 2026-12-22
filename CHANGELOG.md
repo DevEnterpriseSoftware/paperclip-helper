@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.24.1
+
+- **Prices for Claude Opus 5.6 and Sonnet 5.6.** `claude-opus-5-6` and `claude-sonnet-5-6` had no list price, so cost sync couldn't check a reported cost against the run's tokens, and skipped a run that stopped before Claude reported one ("no price for claude-opus-5-6"). Both are now priced at Anthropic's published rates, the same as 5.5's. Per million tokens, Opus 5.6 is $4 input, $0.20 cache hits, $5 5-minute cache writes and $20 output; Sonnet 5.6 is $2, $0.10, $2.50 and $10.
+- **docs/cost-sync.md:** Anthropic's prices were checked on 2026-12-22. No other price had changed.
+- **Tests:** the published-price check covers both models, and `claude-opus-5.6` and `anthropic/claude-sonnet-5-6[1m]` resolve to the new entries.
+- **Three tests that failed from 2026-12-22 fixed.** The host-restart tests run on a fixed date, but the test setup's state store used the real clock, so once that date was a week past it forgot the tests' own records. The store now runs on the test's clock. The Helper itself isn't affected.
+
 ## 1.24.0
 
 After a host or WSL restart, nobody has to be there. Holds behind a run the board cancelled are released, as 1.23.0 meant (on Paperclip 2026.1207.0 none were). With a new setting, the watchdog cancels the runs Paperclip leaves running when it can prove this machine restarted under them, so the agents are back at work without you. And a disposition repair that ran out, which Paperclip's Decisions page offers no action for, can be restored with a command, and is restored with any hold released beside it.
