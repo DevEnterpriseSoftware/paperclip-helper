@@ -294,7 +294,45 @@ The watchdog treats such a monitor (hours out, its notes naming only that run) a
 
 **A broken runner.** A run whose failed jobs all failed in GitHub's "Set up runner" (or "Set up job") step, before checkout, never ran the PR's code: a self-hosted runner's job-started hook that quarantined the machine, say, fails every job on it that way. Before reporting such a run, the watchdog looks at the repository's failed runs of the last day. If another pull request's run failed the same way on the same runner, it tells the board once a day per runner, *"Runner `builder-2` (org/app) fails jobs in "Set up runner", before checkout: 3 runs on 3 pull requests have failed that way since … First error: …"* (the first failure annotation, when the token has **Checks: Read**), and tells the agent *"the CI run you were waiting on failed before checkout, on runner `builder-2` … Not your PR"* instead of the usual report. Such a run is never re-run, flaky pattern or not. A run that is the only one failing that way gets the usual report. The relay treats a merge-group run that failed this way the same: the board is told, and the PR isn't sent back or queued again (see [the relay](relay.md#prs-the-merge-queue-drops-without-a-conflict)).
 
-**Flaky jobs.** Set `WATCHDOG_CI_RERUN_JOBS` to a regular expression matching the names of jobs you know to be flaky, for example `^e2e \(windows\)$|^ci-gate$`. A finished run whose failed jobs *all* match is re-run instead of reported (GitHub's "Re-run failed jobs"), up to `WATCHDOG_CI_RERUN_MAX` times per run (default 2), and only while the run's commit is still its pull request's head: a newer push runs CI by itself. The agent hears nothing until an attempt passes or the re-runs are used up, and the comment then says how many re-runs there were. A run with any other failure is reported straight away. Re-runs need **Actions: Read and write**; if GitHub refuses one, the run is reported instead and the log says which permission is missing. Empty (the default) never re-runs anything.
+**Flaky jobs.** Set `WATCHDOG_CI_RERUN_JOBS` to a regular expression matching the names of jobs you know to be flaky, for example `^e2e \(windows\)$|^ci-gate$`. A finished run whose failed jobs *all* match is re-run instead of reported (GitHub's "Re-run failed jobs"), up to `WATCHDOG_CI_RERUN_MAX` times per run (default 2), and only while the run's commit is still its pull request's head: a newer push runs CI by itself. The agent hears nothing until an attempt passes or the re-runs are used up, and the comment then says how many re-runs there were. A run with any other failure is reported straight away. Re-runs need **Actions: Read and write**; if GitHub refuses one, the run is reported instead and the log says which permission is missing. Empty (the default) never re-runs anything. A run with a [second gate](#a-second-gate-on-a-run) is never re-run, whichever half failed.
+
+#### A second gate on a run
+
+Some repositories keep their slow lanes out of the main workflow: a second workflow, started by `workflow_run`, runs them and reports through a **commit status**. The first run is then green while the lanes are still queued, and "CI passed" would be told hours early. Name the second gate in `CI_SECOND_GATES`, one entry per repository, separated by `;`:
+
+```
+CI_SECOND_GATES=acme/app|checks.yml|slow-gate|slow-lanes run-{run_id} try-{attempt}
+```
+
+| Part | What it is |
+|---|---|
+| `acme/app` | The repository, one of `GITHUB_REPOS`. |
+| `checks.yml` | The first workflow's file in `.github/workflows`: the run agents name. |
+| `slow-gate` | The `context` of the commit status the second workflow publishes. |
+| `slow-lanes run-{run_id} try-{attempt}` | How the second run's title starts, with the first run's id and attempt. The second workflow sets it: ``run-name: slow-lanes run-${{ github.event.workflow_run.id }} try-${{ github.event.workflow_run.run_attempt }} …``. A space at its end isn't needed: attempt 1 never matches attempt 10. |
+
+**Give the token "Commit statuses: Read" first,** besides **Actions: Read** ([the GitHub token](relay.md#the-github-token)); `pch check` says whether it can read them. Without the setting nothing changes: a completed run is the whole verdict, and no status is read.
+
+A run of that workflow, for the events `pull_request`, `merge_group`, `push` and `schedule`, then counts as:
+
+| The run | Its second gate | The Helper |
+|---|---|---|
+| Not completed | (not read) | Waits, as for any run. |
+| Completed, not `success` | (not read) | Finished: as for any run. |
+| `success` | `pending`, or not found | **Not finished:** nothing is said, and the backstop monitor stays. |
+| `success` | `success` | **Finished, green.** |
+| `success` | `failure` or `error` | **Finished, red:** the agent is woken as for a red run, with the status's description and link and the second run's failed jobs. |
+
+- **Which status.** The newest status on a commit can belong to another run (a skipped draft's, or one after the merge). One counts only when it has that context, `github-actions[bot]` wrote it, and the run its `target_url` names has a title that starts as configured, for this run and attempt.
+- **The newest run counts.** Before the gate is read, the workflow's runs for the same event and commit are listed; when there is a newer one, that one is followed, and the older one isn't reported. The report names both.
+- **No time limit while the second run is open.** Its lanes can queue for days. The backstop monitor is moved out whenever less than half of `WATCHDOG_CI_BACKSTOP_MIN` is left, so it doesn't fire ("watchdog: moved the CI backstop monitor out: the run's second gate is still open"); the issue is still looked at once it hasn't been touched for three days; and a [hold kept for CI](#holds-on-an-agent-waiting-on-ci) is kept past the backstop's own timeout.
+- **Two cases are red after 10 minutes,** since nothing else would end them: the second run has completed with its status still `pending` (*"the second CI run ended without a verdict"*), or the run is green and no status was published (*"no verdict was published by the second CI run"*). Not while any second run for it is still open.
+- **When GitHub refuses the statuses** (401 or 403), the run is neither green nor red: nothing is reported, one warning per repository names the permission, and the backstop, no longer moved out, wakes the agent when it comes due.
+- **Once per verdict.** When you or an agent re-run the second run, its new verdict is reported too.
+- **Never re-run by the Helper** (`WATCHDOG_CI_RERUN_JOBS`): a re-run is a new attempt, and the second workflow may refuse one. A new push, or a new run, starts both.
+- **Other events** (`workflow_dispatch`, say) and other workflows have no second gate.
+- **`pch ready` and [19](#19-prs-ready-to-queue)** go by what GitHub calls clean, which is every *required* check green. Require the second gate's status in the branch protection or ruleset too, or a PR can show as ready before it has reported.
+- `pch check RUN` (a run's URL or id) says how the Helper reads a run, gate included. The relay reads the same gate for [PRs the merge queue drops](relay.md#prs-the-merge-queue-drops-without-a-conflict).
 
 ## 12. Answers that reach nobody
 
@@ -542,7 +580,7 @@ So from 1.17.0 to 1.21.0, while the run the agent waits on was still going, 7 an
 
 7's runs may have done something (they ran, with no process record), so 7 still keeps its hold while the run goes, and so does 22 with `WATCHDOG_KEEP_HOLDS_FOR_CI` on:
 
-- **Which issues.** The held issue carries the watchdog's backstop on its policy, or the watchdog's record of it (kept while the issue is held, even after a comment reopened it to `todo` and Paperclip cleared the monitor), and that run is still queued or running on GitHub. While GitHub doesn't answer, the hold is kept too. Never past the backstop's own timeout: after that, the hold is released as usual.
+- **Which issues.** The held issue carries the watchdog's backstop on its policy, or the watchdog's record of it (kept while the issue is held, even after a comment reopened it to `todo` and Paperclip cleared the monitor), and that run is still queued or running on GitHub. While GitHub doesn't answer, the hold is kept too. Never past the backstop's own timeout: after that, the hold is released as usual (except while the run's [second gate](#a-second-gate-on-a-run) is open, which has no time limit).
 - **While the run goes,** nothing is released and nobody is woken. One log line per hold says so ("a hold on an issue waiting on CI is kept until the run finishes", with the rule, the run and its state), and `pch why` says why the hold stays.
 - **When it finishes,** the watchdog posts the run's report on the held issue, where Paperclip saves it behind the hold, and clears the backstop in the same step. It then releases the hold (without putting the backstop back: there is nothing left to wait on), and the release delivers the saved report. The agent wakes once, with the result, and the watchdog adds no comment of its own. The board's note says the hold waited for CI. Flaky jobs are re-run first as usual (`WATCHDOG_CI_RERUN_JOBS`), and the hold stays while they run. A run cancelled by a newer push, skipped, or whose branch has moved on has nothing to report: the release alone wakes the agent.
 - A report the CI check posted on the held issue first (the two run on their own schedules) is delivered by the release the same way, and that check asks the hold scan to look at once.
@@ -693,9 +731,10 @@ These look similar in Paperclip, and `pch why ISSUE` tells them apart:
 | `WATCHDOG_ROUTE_QUESTIONS` | `true` | Give an agent an issue for each question card a teammate addressed to it that Paperclip never delivered, and close it once the card is answered (10 above). `false` leaves them to you; `pch blocked` lists them. |
 | `WATCHDOG_PAUSED_ADDRESSEE_CARDS` | `true` | Answer a card an agent asked the board because the teammate it was for was paused, once that teammate is back: ask them directly ([10 above](#a-card-for-the-board-because-a-teammate-was-paused)). Needs `WATCHDOG_ROUTE_QUESTIONS`. |
 | `WATCHDOG_CI_RUNS` | `true` | Tell an agent that a CI run it said it waits on has finished (11 above), and hold its wait with a backstop monitor meanwhile (`WATCHDOG_CI_BACKSTOP_MIN`). Needs `GITHUB_TOKEN` or `GITHUB_TOKEN_FILE` with **Actions: Read**; without a token it is off. A monitor whose notes name the run is cleared when the run is reported; one still due that names something else keeps the report back. |
-| `WATCHDOG_CI_RERUN_JOBS` | none | A regular expression for jobs known to be flaky. A run whose failed jobs all match is re-run before it is reported. Needs **Actions: Read and write**. Empty: never re-run. |
+| `WATCHDOG_CI_RERUN_JOBS` | none | A regular expression for jobs known to be flaky. A run whose failed jobs all match is re-run before it is reported. Needs **Actions: Read and write**. Never a run with a second gate (`CI_SECOND_GATES`). Empty: never re-run. |
 | `WATCHDOG_CI_RERUN_MAX` | `2` | Re-runs per run, at most. |
 | `WATCHDOG_CI_BACKSTOP_MIN` | `360` | Minutes out for the Paperclip monitor the watchdog gives an issue in progress while the CI run its agent waits on is still going (11 above): the live path Paperclip's disposition guard asks for. Cleared once the agent's run for the report has started; fires only if the report never comes. At least the runs' worst case; `0` turns it off, under 30 is refused. Part of `WATCHDOG_CI_RUNS`. |
+| `CI_SECOND_GATES` | none | Repositories where a CI run is finished only once a second workflow has reported through a commit status: `owner/repo\|workflow file\|status context\|start of the second run's title`, separated by `;` ([a second gate on a run](#a-second-gate-on-a-run)). The relay's merge-queue drops use it too. Needs **Commit statuses: Read** as well as **Actions: Read**. |
 | `WATCHDOG_DELIVER_ANSWERS` | `true` | Return an issue waiting on your decision to the agent whose card you answered meanwhile, as your "changes requested" (12 above). |
 | `WATCHDOG_RETURN_ESCALATED_REVIEWS` | `false` | Return a review Paperclip escalated to you after its review-round limit to the implementer, `WATCHDOG_MAX_NUDGES` times per issue (13 above). |
 | `WATCHDOG_CANCELLED_BLOCKERS` | `true` | Tell an agent once that its issue is blocked by a cancelled issue, with why it was cancelled (14 above). |

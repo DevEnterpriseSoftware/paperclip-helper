@@ -7,7 +7,8 @@
 // comment on the ones it sends back or explains: "Pull requests" access on the
 // repositories in GITHUB_REPOS, read to look, read and write to comment. Merge-queue
 // drops and the CI check read workflow runs and their jobs ("Actions: Read"), and a
-// failed check's annotation ("Checks: Read", optional). Only for jobs you named as
+// failed check's annotation ("Checks: Read", optional); a CI run's second gate
+// (CI_SECOND_GATES) is a commit status ("Commit statuses: Read"). Only for jobs you named as
 // flaky does the watchdog re-run failed jobs ("Actions: Read and write"), and only
 // with RELAY_REQUEUE_ON_INFRA_DROP (off by default) does the relay put a PR back in
 // the merge queue (a token allowed to merge). It never merges, pushes, closes or
@@ -130,11 +131,13 @@ export function createGitHub({ config, log, fetchImpl = globalThis.fetch, sleep 
         ? "Actions"
         : /\/check-runs|\/check-suites/.test(path)
           ? "Checks"
-          : /\/branches\/|\/contents\//.test(path)
-            ? "Contents"
-            : /^\/repos\/[^/]+\/[^/]+$/.test(path)
-              ? "Metadata"
-              : "Pull requests";
+          : /\/commits\/.+\/statuses/.test(path)
+            ? "Commit statuses"
+            : /\/branches\/|\/contents\//.test(path)
+              ? "Contents"
+              : /^\/repos\/[^/]+\/[^/]+$/.test(path)
+                ? "Metadata"
+                : "Pull requests";
       if (res.status === 403) {
         return new GitHubError(`${summary}. ${source} needs "${scope}: ${need}" on this repository.`, meta);
       }
@@ -253,6 +256,12 @@ export function createGitHub({ config, log, fetchImpl = globalThis.fetch, sleep 
     async workflowJobs(repo, id) {
       const data = await request("GET", `/repos/${repo}/actions/runs/${id}/jobs?filter=latest&per_page=100`);
       return Array.isArray(data?.jobs) ? data.jobs : [];
+    },
+    // A page of a commit's statuses, newest first, for a run's second gate (second-gate.mjs;
+    // needs "Commit statuses: Read"). `ref`: a SHA, or heads/<branch>.
+    async commitStatuses(repo, ref, { page = 1, perPage = PAGE_SIZE } = {}) {
+      const rows = await request("GET", `/repos/${repo}/commits/${String(ref).split("/").map(encodeURIComponent).join("/")}/statuses?per_page=${perPage}&page=${page}`);
+      return Array.isArray(rows) ? rows : [];
     },
     rerunFailedJobs: (repo, id) => request("POST", `/repos/${repo}/actions/runs/${id}/rerun-failed-jobs`, {}),
     repository: (repo) => request("GET", `/repos/${repo}`),

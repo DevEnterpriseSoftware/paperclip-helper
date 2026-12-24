@@ -5,6 +5,7 @@
 // stops; one-off commands carry on).
 
 import path from "node:path";
+import { parseSecondGates } from "./second-gate.mjs";
 
 const TRUE = /^(1|true|yes|on)$/i;
 const FALSE = /^(0|false|no|off)$/i;
@@ -114,6 +115,9 @@ export function loadConfig(env = process.env) {
   if (backstopMin !== "" && Number(backstopMin) > 0 && Number(backstopMin) < 30) {
     problems.push(`WATCHDOG_CI_BACKSTOP_MIN=${backstopMin} must be 0 (off) or at least 30`);
   }
+  const repos = list("GITHUB_REPOS").map((s) => s.toLowerCase());
+  const secondGates = parseSecondGates(get("CI_SECOND_GATES"), repos);
+  problems.push(...secondGates.problems);
   const sweepSec = get("RELAY_CONFLICT_SWEEP_SEC");
   if (sweepSec !== "" && Number(sweepSec) > 0 && Number(sweepSec) < 60) {
     problems.push(`RELAY_CONFLICT_SWEEP_SEC=${sweepSec} must be 0 (off) or at least 60`);
@@ -143,7 +147,11 @@ export function loadConfig(env = process.env) {
     webhookPath,
     secret: get("GITHUB_WEBHOOK_SECRET"),
     ownerLogin: get("GITHUB_OWNER_LOGIN").toLowerCase(),
-    repos: list("GITHUB_REPOS").map((s) => s.toLowerCase()),
+    repos,
+    // A CI run that is finished only once a second workflow has reported through a commit
+    // status (second-gate.mjs): [{ repo, workflow, context, title }]. Read by the watchdog's CI
+    // check and the relay's merge-queue drops. Empty: a completed run is the whole verdict.
+    secondGates: secondGates.gates,
     // Empty: use every company's own issue prefix, read from Paperclip.
     prefixes: list("ISSUE_PREFIXES").map((s) => s.toUpperCase().replace(/[^A-Z0-9]/g, "")).filter(Boolean),
     // Post a newly opened PR's URL on its issue, so Paperclip links the PR.

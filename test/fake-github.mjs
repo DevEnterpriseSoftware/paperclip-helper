@@ -24,6 +24,7 @@ export async function startFakeGitHub({ token = "ghp_testtoken0123456789abcdef" 
   const pulls = {}; // "org/app" → [pull]
   const runs = {}; // "org/app" → { [runId]: workflow run, with `jobs` (served on the jobs route) and `onRerun(run)` }
   const reruns = []; // { repo, id }
+  const statuses = {}; // "org/app" → { [sha]: [commit status], newest first }
   const annotations = {}; // check run (job) id → [{ annotation_level, message }]
   const graphql = []; // { query, variables }
   const comments = []; // { repo, number, body }
@@ -87,8 +88,19 @@ export async function startFakeGitHub({ token = "ghp_testtoken0123456789abcdef" 
           : found.mergeable;
         return send(res, 200, { ...found, mergeable });
       }
-      m = url.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/actions\/runs$/);
+      // A commit's statuses, newest first, paged. The ref is a SHA or heads/<branch>.
+      m = url.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/commits\/(.+)\/statuses$/);
       if (m && req.method === "GET") {
+        if (fail["GET statuses"]) return send(res, fail["GET statuses"], { message: fail["GET statuses"] === 401 ? "Bad credentials" : "Resource not accessible by personal access token" });
+        const perPage = Number(url.searchParams.get("per_page") ?? 30);
+        const page = Number(url.searchParams.get("page") ?? 1);
+        const rows = statuses[m[1]]?.[decodeURIComponent(m[2])] ?? [];
+        return send(res, 200, rows.slice((page - 1) * perPage, page * perPage));
+      }
+      // One workflow's runs, by its file name: the list below, for the runs whose path is that file.
+      m = url.pathname.match(/^\/repos\/([^/]+\/[^/]+)\/actions(?:\/workflows\/([^/]+))?\/runs$/);
+      if (m && req.method === "GET") {
+        const file = m[2] ? decodeURIComponent(m[2]) : null;
         // Newest first, filtered by event and `created=>=<time>`, paged, like GitHub's list.
         // `head_sha` too (the runs of one commit).
         const event = url.searchParams.get("event");
@@ -97,6 +109,7 @@ export async function startFakeGitHub({ token = "ghp_testtoken0123456789abcdef" 
         const perPage = Number(url.searchParams.get("per_page") ?? 30);
         const page = Number(url.searchParams.get("page") ?? 1);
         const rows = Object.values(runs[m[1]] ?? {})
+          .filter((r) => !file || String(r.path ?? "").split("@")[0].endsWith(`/${file}`))
           .filter((r) => (!event || r.event === event) && (!headSha || r.head_sha === headSha) && (!after || Date.parse(r.created_at) >= after))
           .sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0) || Number(b.id) - Number(a.id))
           .map(({ jobs, onRerun, ...rest }) => rest);
@@ -150,6 +163,7 @@ export async function startFakeGitHub({ token = "ghp_testtoken0123456789abcdef" 
     pulls,
     runs,
     reruns,
+    statuses,
     annotations,
     graphql,
     comments,

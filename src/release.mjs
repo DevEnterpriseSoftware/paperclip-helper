@@ -307,18 +307,22 @@ async function restoreMonitor(api, id, monitor) {
 //
 // The backstop on the held issue: the policy's monitor, the Helper's, still scheduled,
 // and the issue still the held run's agent's. `recorded` (the watchdog's record of the
-// backstop it scheduled) stands in when Paperclip has cleared it from the policy.
+// backstop it scheduled) stands in when Paperclip has cleared it from the policy, or when the
+// policy's has timed out and the wait goes on (a CI run's second gate, ci-runs.mjs outlasts).
 export function heldBackstop(facts, { recorded = null, now = Date.now() } = {}) {
   const { issue, hold } = facts ?? {};
   if (!issue || !hold?.agentId || issue.assigneeAgentId !== hold.agentId || issue.assigneeUserId) return null;
   if (reviewPending(issue) || ["done", "cancelled", "in_review"].includes(issue.status)) return null;
   const monitor = issue.executionPolicy?.monitor ?? null;
+  const ends = (m) => Date.parse(m.timeoutAt ?? m.nextCheckAt ?? "");
+  const m = recorded?.agentId === hold.agentId ? recorded.monitor : null;
+  const standIn = m && isBackstop(m) && ends(m) > now ? m : null;
   if (monitor) {
     const state = issue.executionState?.monitor;
-    return isBackstop(monitor) && (!state || state.status === "scheduled") ? monitor : null;
+    if (!isBackstop(monitor) || (state && state.status !== "scheduled")) return null;
+    return ends(monitor) <= now && standIn ? standIn : monitor;
   }
-  const m = recorded?.agentId === hold.agentId ? recorded.monitor : null;
-  return m && isBackstop(m) && Date.parse(m.timeoutAt ?? m.nextCheckAt ?? "") > now ? m : null;
+  return standIn;
 }
 
 // After the release: the issue (in todo, the held run's agent's, no longer held) back in

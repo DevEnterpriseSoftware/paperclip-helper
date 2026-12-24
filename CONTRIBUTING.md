@@ -20,6 +20,7 @@ src/
   identifiers.mjs   finding issue identifiers (ACM-12) in PR titles, branches and bodies
   watchdog.mjs      stalled-work checks and nudges (the list of checks is at its top)
   ci-runs.mjs       watchdog 11: CI runs agents wait on, the backstop monitor that holds the wait, and runners that fail every job's set-up
+  second-gate.mjs   a CI run's second gate (CI_SECOND_GATES): the commit status of a second workflow, for ci-runs, merge-queue and `pch check`
   board-held.mjs    watchdog 12, 13: issues waiting on your review
   questions.mjs     watchdog 10: question cards addressed to a teammate, and cards for the board about a paused teammate
   release.mjs       watchdog 7, 22 and `pch release`: holds Paperclip can't release, runs that never started, and runs the board cancelled
