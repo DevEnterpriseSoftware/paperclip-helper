@@ -102,15 +102,16 @@ export async function startFakeGitHub({ token = "ghp_testtoken0123456789abcdef" 
       if (m && req.method === "GET") {
         const file = m[2] ? decodeURIComponent(m[2]) : null;
         // Newest first, filtered by event and `created=>=<time>`, paged, like GitHub's list.
-        // `head_sha` too (the runs of one commit).
+        // `head_sha` (the runs of one commit) and `branch` too.
         const event = url.searchParams.get("event");
         const headSha = url.searchParams.get("head_sha");
+        const branch = url.searchParams.get("branch");
         const after = Date.parse(String(url.searchParams.get("created") ?? "").replace(/^>=/, "")) || 0;
         const perPage = Number(url.searchParams.get("per_page") ?? 30);
         const page = Number(url.searchParams.get("page") ?? 1);
         const rows = Object.values(runs[m[1]] ?? {})
           .filter((r) => !file || String(r.path ?? "").split("@")[0].endsWith(`/${file}`))
-          .filter((r) => (!event || r.event === event) && (!headSha || r.head_sha === headSha) && (!after || Date.parse(r.created_at) >= after))
+          .filter((r) => (!event || r.event === event) && (!headSha || r.head_sha === headSha) && (!branch || r.head_branch === branch) && (!after || Date.parse(r.created_at) >= after))
           .sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0) || Number(b.id) - Number(a.id))
           .map(({ jobs, onRerun, ...rest }) => rest);
         return send(res, 200, { total_count: rows.length, workflow_runs: rows.slice((page - 1) * perPage, page * perPage) });

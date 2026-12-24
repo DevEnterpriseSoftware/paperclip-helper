@@ -54,7 +54,7 @@ import { createConflictSweep } from "./conflicts.mjs";
 import { createMergeQueueHandler, QUEUE_BOT } from "./merge-queue.mjs";
 import { createDecisions, decisionNote, mergedKey } from "./decisions.mjs";
 import { createWebhookServer } from "./webhook-server.mjs";
-import { findIdentifiers } from "./identifiers.mjs";
+import { findIdentifiers, titleIdentifier } from "./identifiers.mjs";
 
 const MAX_FORWARDED_CHARS = 20_000;
 const LINK_ACTIONS = new Set(["opened", "reopened", "ready_for_review"]);
@@ -92,13 +92,13 @@ export function mergedByOwner(state, repo, pr, { by, decided, at }) {
 export function createRelay(ctx, state, { github, sleep, answerWithinMs } = {}) {
   const { config, log } = ctx;
   const prefixLabel = () => (ctx.prefixes().length ? ctx.prefixes().join("/") : "Paperclip");
-  const decisions = createDecisions(ctx);
+  const hasToken = Boolean(config.githubToken || config.githubTokenFile);
+  const gh = github ?? (hasToken ? createGitHub({ config, log }) : null);
+  const decisions = createDecisions(ctx, { github: gh });
   const { decide, addNote, commentOnTarget, resolveTarget } = decisions;
 
   // ------------------------------------------------------------ work after the answer
 
-  const hasToken = Boolean(config.githubToken || config.githubTokenFile);
-  const gh = github ?? (hasToken ? createGitHub({ config, log }) : null);
   const background = new Set();
   const inBackground = (work, what) => {
     const run = work.catch((err) => log.error(what, { error: err.message }));
@@ -116,7 +116,7 @@ export function createRelay(ctx, state, { github, sleep, answerWithinMs } = {}) 
     log("relay: merge-queue drops aren't handled: no GitHub token (set GITHUB_TOKEN or GITHUB_TOKEN_FILE, with Actions: Read)");
   }
   const mergeQueue = config.relayMergeQueue && gh
-    ? createMergeQueueHandler({ ctx, state, github: gh, decisions, sweepConflicts: conflicts ? (repo, base) => sweepConflicts(repo, base) : null })
+    ? createMergeQueueHandler({ ctx, state, github: gh, decisions, sleep, sweepConflicts: conflicts ? (repo, base) => sweepConflicts(repo, base) : null })
     : null;
   let timer = null;
 
@@ -134,6 +134,15 @@ export function createRelay(ctx, state, { github, sleep, answerWithinMs } = {}) 
       "relay: could not note on the PR",
     );
     return out;
+  }
+
+  // The PR of a /changes or /approve comment, which GitHub sends as an issue, without its
+  // branch. When the title doesn't start with an identifier, the branch may be all that says
+  // whose the PR is (its body can mention another issue), so it is read, given a token.
+  async function commandPr(repo, issue, prefixes) {
+    if (!gh || titleIdentifier(issue, prefixes)) return issue;
+    const full = await gh.pull(repo, issue.number).catch(() => null);
+    return full?.head?.ref ? { ...issue, head: full.head } : issue;
   }
 
   // ------------------------------------------------------------ GitHub events
@@ -248,20 +257,22 @@ export function createRelay(ctx, state, { github, sleep, answerWithinMs } = {}) 
       // With your own token, the helper's PR comments arrive as yours.
       if (String(payload.comment?.body ?? "").includes(HELPER_MARK)) return { ignored: "the helper's own comment" };
       // The issue stands in for the PR (title, body, number, html_url), but it has
-      // no branch, so only the title and body are searched for identifiers.
-      const pr = payload.issue;
+      // no branch, so only the title and body are searched for identifiers, but for a
+      // command whose PR's title names none (commandPr).
       const kind = command(payload.comment.body);
+      const pr = kind ? await commandPr(payload.repository.full_name, payload.issue, prefixes) : payload.issue;
+      const fromComment = !pr.head;
       const asked = `Your \`/${kind}\``;
       const identifiers = findIdentifiers(pr, prefixes);
       if (!identifiers.length) {
         const ignored = { ignored: `${prLabel(pr)} names no ${prefixLabel()} issue` };
-        return kind ? noteOnPr(payload, pr.number, { kind, asked, result: ignored, identifiers, fromComment: true }) : ignored;
+        return kind ? noteOnPr(payload, pr.number, { kind, asked, result: ignored, identifiers, fromComment }) : ignored;
       }
       const text = clip(stripCommand(payload.comment.body));
       const comment = `${heading(kind, "Comment", pr)} (${payload.comment.html_url}):\n\n${text || "(no text)"}`;
       if (kind) {
         const result = await decide({ pr, identifiers, kind, comment });
-        return noteOnPr(payload, pr.number, { kind, asked, result, identifiers, fromComment: true });
+        return noteOnPr(payload, pr.number, { kind, asked, result, identifiers, fromComment });
       }
       return commentOnTarget(pr, identifiers, comment);
     }
@@ -304,6 +315,7 @@ export function createRelay(ctx, state, { github, sleep, answerWithinMs } = {}) 
       } while (background.size);
     },
     async stop() {
+      mergeQueue?.stop();
       await timer?.stop();
       await webhooks.close();
       await Promise.allSettled([...background]);

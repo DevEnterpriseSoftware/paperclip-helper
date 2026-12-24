@@ -13,7 +13,8 @@
 //   * CI_FAILURE where every job passed and only the run's second gate is red
 //     (CI_SECOND_GATES, second-gate.mjs: a second workflow's commit status): the PR is at
 //     fault too, sent back with the status's description and link, and the second run's
-//     failed jobs;
+//     failed jobs. The same when the gate turned red while the first run was still going:
+//     GitHub drops the PR at once, and cancels the rest of that run after it;
 //   * CI_FAILURE whose failed jobs all failed setting up their runner, before
 //     checkout ("Set up runner": a self-hosted runner's job-started hook, say): none
 //     of the PR's code ran, so the board is told and the PR isn't sent back or
@@ -29,10 +30,15 @@
 //   * any other reason (removed by hand, branch protections, the queue cleared): left
 //     alone. Without a reason (an older GitHub Enterprise Server), the runs decide.
 //
+// CI_FAILURE that nothing explains while a run of the group is still open is looked at again
+// a few times over the next two minutes (GitHub's API can be behind its queue) before the
+// board is told it is unexplained. What GitHub cancelled since the drop, and what failed for
+// that, explains nothing.
+//
 // Once per merge-group commit. Needs a GitHub token with "Actions: Read" (and
 // "Checks: Read" for the annotation, "Commit statuses: Read" for a second gate).
 
-import { CLOSED_STATUSES, prLabel, RELAYED_SIGNATURE, signed } from "./util.mjs";
+import { CLOSED_STATUSES, prLabel, RELAYED_SIGNATURE, signed, ts } from "./util.mjs";
 import { findIdentifiers } from "./identifiers.mjs";
 import { noteToBoard } from "./board-note.mjs";
 import { blockedNote } from "./decisions.mjs";
@@ -43,7 +49,8 @@ export const QUEUE_BOT = "github-merge-queue[bot]";
 const FAILED = new Set(["failure", "timed_out", "startup_failure"]);
 const CANCELLED = new Set(["cancelled"]);
 const RUN_PAGE = 100;
-
+// The further looks at a drop nothing explains yet, each this long after the one before.
+const LOOK_AGAIN_MS = [15_000, 30_000, 60_000];
 
 // The merge group's branch for one PR into one base.
 const queueBranchPrefix = (base, number) => `gh-readonly-queue/${base}/pr-${number}-`;
@@ -61,27 +68,43 @@ export function latestGroupRuns(runs, base, number) {
 // What dropped the PR, from its latest merge group's runs and their jobs:
 // { kind: "failed", run, jobs, gate? } | { kind: "runner", run, jobs, runner } | { kind: "cancelled", run, jobs } | { kind: "timeout", runs }.
 // A run whose second gate was read has it as `gate`, with the second run's failed jobs. A red
-// one that was published explains the drop before a cancelled run does; one that is red only
-// because nothing was published, after.
+// one that was published explains the drop when no job of the group failed before it, and
+// before a cancelled run does; one that is red only because nothing was published, after.
 export function classifyDrop(groupRuns) {
   const redGate = (missing) => {
     const run = groupRuns.find((r) => r.gate?.state === "failure" && Boolean(r.gate.missing) === missing);
     return run ? { kind: "failed", run, jobs: run.gate.jobs ?? [], gate: run.gate } : null;
   };
+  const failedIn = (run) => (run.jobs ?? []).filter((j) => FAILED.has(j.conclusion));
+  const failedWhole = (run) => FAILED.has(run.conclusion) && !(run.jobs ?? []).length; // its jobs couldn't be read
+  const published = redGate(false);
+  if (published && !groupRuns.some((run) => failedWhole(run) || failedIn(run).some((j) => ts(j.completed_at) <= published.gate.at))) return published;
   for (const run of groupRuns) {
-    const failed = (run.jobs ?? []).filter((j) => FAILED.has(j.conclusion));
+    const failed = failedIn(run);
     const runner = failed.length ? setupFailureRunner(run.jobs) : null;
     if (runner) return { kind: "runner", run, jobs: failed, runner };
-    if (failed.length || (FAILED.has(run.conclusion) && !(run.jobs ?? []).length)) return { kind: "failed", run, jobs: failed };
+    if (failed.length || failedWhole(run)) return { kind: "failed", run, jobs: failed };
   }
-  const published = redGate(false);
-  if (published) return published;
   for (const run of groupRuns) {
     const cancelled = (run.jobs ?? []).filter((j) => CANCELLED.has(j.conclusion));
     if (cancelled.length || CANCELLED.has(run.conclusion)) return { kind: "cancelled", run, jobs: cancelled };
   }
   return redGate(true) ?? { kind: "timeout", runs: groupRuns };
 }
+
+// A run read again after the drop, without what the drop did to it: GitHub cancels what is
+// left of the group, and a job that sums the others up then fails. No job was cancelled when
+// it was first looked at (that would have explained the drop), so any that is now was
+// cancelled since.
+export function beforeCancel(run) {
+  const cancelled = (run.jobs ?? []).filter((j) => CANCELLED.has(j.conclusion));
+  if (!cancelled.length && !CANCELLED.has(run.conclusion)) return run;
+  const at = Math.min(...cancelled.map((j) => ts(j.completed_at)));
+  return { ...run, conclusion: null, jobs: (run.jobs ?? []).filter((j) => !CANCELLED.has(j.conclusion) && !(FAILED.has(j.conclusion) && ts(j.completed_at) >= at)) };
+}
+
+// Is anything of the run still to come: the run itself, or its second gate?
+const stillOpen = (run) => run.status !== "completed" || run.gate?.state === "pending";
 
 // Where to look at what dropped the PR: the second run for a red gate, else the run.
 const linkOf = (drop, pr) => drop.gate?.url ?? drop.run?.html_url ?? pr.html_url;
@@ -93,7 +116,16 @@ function failureBrief(pr, { run, jobs, gate }, annotation) {
     "",
     `The merge queue tested ${prLabel(pr)} combined with \`${base}\` and the PRs ahead of it, and removed it because a check failed: ${gate?.url ?? run.html_url ?? `run ${run.id}`}`,
   ];
-  if (gate) lines.push("", `Every job of ${run.name ?? "the first"} run ${run.id} passed, but its second gate, \`${gate.context}\`, failed${gateReason(gate) ? `: ${gateReason(gate)}` : ""}.`);
+  if (gate) {
+    const first = `${run.name ?? "the first"} run ${run.id}`;
+    const said = gateReason(gate) ? `: ${gateReason(gate)}` : "";
+    lines.push(
+      "",
+      run.conclusion === "success"
+        ? `Every job of ${first} passed, but its second gate, \`${gate.context}\`, failed${said}.`
+        : `The second gate of ${first}, \`${gate.context}\`, failed while that run was still going${said}. GitHub removed the PR then, so that run has no verdict of its own.`,
+    );
+  }
   if (jobs.length) lines.push("", `Failed: ${jobs.map((j) => `\`${j.name}\``).join(", ")}.`);
   if (annotation) lines.push("", "First failure:", "", ...String(annotation).split("\n").slice(0, 20).map((l) => `> ${l}`));
   lines.push(
@@ -135,11 +167,28 @@ export function dropReason(reason) {
   return "other";
 }
 
-export function createMergeQueueHandler({ ctx, state, github, decisions, sweepConflicts }) {
+export function createMergeQueueHandler({ ctx, state, github, decisions, sweepConflicts, sleep }) {
   const { config, log, api } = ctx;
   const records = state.queue;
   const secondGate = createSecondGate({ gates: config.secondGates, github, log, now: () => ctx.now(), source: "relay" });
   const stats = { dropped: 0, sentBack: 0, noted: 0, requeued: 0, lastError: null };
+
+  // The wait before a further look, cut short when the Helper stops.
+  let stopping = false;
+  const wakers = new Set();
+  const wait = sleep ?? ((ms) => new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      wakers.delete(done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    wakers.add(done);
+  }));
+  function stop() {
+    stopping = true;
+    for (const done of [...wakers]) done();
+  }
 
   // Who queued the PR last, from pull_request.enqueued (kept in the state file).
   function enqueued(repo, payload) {
@@ -160,16 +209,33 @@ export function createMergeQueueHandler({ ctx, state, github, decisions, sweepCo
       if (rows.length < RUN_PAGE) break;
     }
     const runs = latestGroupRuns(all, base, number);
-    for (const run of runs) {
-      run.jobs = await github.workflowJobs(repo, run.id).catch(() => []);
-      if (!secondGate.due(repo, run)) continue;
-      // A run a newer one replaced says nothing: the newer one is in the group too.
-      const { gate, replaced } = await secondGate.resolve(repo, run);
-      if (replaced != null || !gate) continue;
-      run.gate = gate;
-      if (gate.state === "failure" && gate.runId) gate.jobs = failedJobs(await github.workflowJobs(repo, gate.runId).catch(() => []));
-    }
+    for (const run of runs) await readJobsAndGate(repo, run, runs);
     return runs;
+  }
+
+  // The run's jobs, and its second gate, whatever the run itself is doing: a red gate makes
+  // GitHub drop the PR at once. (Only a green run's gate can be red for want of a status.)
+  async function readJobsAndGate(repo, run, group) {
+    run.jobs = await github.workflowJobs(repo, run.id).catch(() => []);
+    if (!secondGate.has(repo, run)) return;
+    // A run a newer one replaced says nothing: the newer one is in the group too.
+    if (group.some((r) => r.event === run.event && Number(r.id) > Number(run.id) && secondGate.has(repo, r))) return;
+    const { gate, replaced } = secondGate.due(repo, run) ? await secondGate.resolve(repo, run) : { gate: await secondGate.published(repo, run) };
+    if (replaced != null || !gate) return;
+    run.gate = gate;
+    if (gate.state === "failure" && gate.runId) gate.jobs = failedJobs(await github.workflowJobs(repo, gate.runId).catch(() => []));
+  }
+
+  // The same runs read again, without what the drop did to them (beforeCancel). By id: a PR
+  // queued again meanwhile has a newer merge group. A run GitHub doesn't answer for stays as it was.
+  async function readAgain(repo, runs) {
+    const out = [];
+    for (const before of runs) {
+      const run = await github.workflowRun(repo, before.id).catch(() => null);
+      if (run) await readJobsAndGate(repo, run, runs);
+      out.push(run ? beforeCancel(run) : before);
+    }
+    return out;
   }
 
   // The first failure annotation of a failed job, if GitHub shows it ("Checks: Read").
@@ -253,8 +319,20 @@ export function createMergeQueueHandler({ ctx, state, github, decisions, sweepCo
     const identifiers = findIdentifiers(pr, ctx.prefixes());
     if (!identifiers.length) return { ignored: `${prLabel(pr)} names no Paperclip issue` };
 
-    const runs = why === "conflict" ? [] : await groupRuns(repo, pr.base?.ref, number);
-    const drop = why === "conflict" ? { kind: "queue-conflict" } : why === "timeout" ? { kind: "timeout", runs } : classifyDrop(runs);
+    const droppedAt = ctx.now();
+    let runs = why === "conflict" ? [] : await groupRuns(repo, pr.base?.ref, number);
+    let drop = why === "conflict" ? { kind: "queue-conflict" } : why === "timeout" ? { kind: "timeout", runs } : classifyDrop(runs);
+    // Nothing explains it yet, and a run of the group is still open: looked at again shortly.
+    for (const ms of LOOK_AGAIN_MS) {
+      if (why !== "failure" || drop.kind !== "timeout" || stopping || !runs.some(stillOpen)) break;
+      log("relay: nothing explains a merge-queue drop yet and a run of its merge group is still open; looking again shortly", { repo, pr: number, inSec: ms / 1000 });
+      await wait(ms);
+      const fresh = await github.pull(repo, number).catch(() => null);
+      if (fresh && (fresh.merged || fresh.state !== "open")) return { ignored: `${prLabel(pr)} is ${fresh.merged ? "merged" : fresh.state}` };
+      if ((records.get(`enqueued:${repo}#${number}`)?.at ?? 0) > droppedAt) return { ignored: `${prLabel(pr)} was queued again` };
+      runs = await readAgain(repo, runs);
+      drop = classifyDrop(runs);
+    }
     // Asked to say what failed, but no failed or cancelled job to show for it: say so rather than guess.
     if (why === "failure" && drop.kind === "timeout") drop.kind = "unexplained";
     if (why === null && !runs.length) return { ignored: `no reason given and no merge-group run found for ${prLabel(pr)}` };
@@ -308,5 +386,5 @@ export function createMergeQueueHandler({ ctx, state, github, decisions, sweepCo
     return { ...out, identifier: result.identifier, action: result.action, ...(again ? { requeued: again.requeued } : {}) };
   }
 
-  return { handle, enqueued, stats };
+  return { handle, enqueued, stats, stop };
 }

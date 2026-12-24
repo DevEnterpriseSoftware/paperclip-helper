@@ -61,8 +61,7 @@ test("a /changes that isn't waiting on you is copied to the issue and explained 
   assert.equal(note.repo, "Org/App");
   assert.equal(note.number, 31);
   assert.match(note.body, /^\*\*Your `\/changes` was not recorded as a decision\.\*\*/);
-  assert.match(note.body, /This PR names ACM-251, ACM-419\./);
-  assert.match(note.body, /the relay used the first one, ACM-251 \(blocked, review stage\)/);
+  assert.match(note.body, /This PR names ACM-251, ACM-419, and belongs to ACM-251 \(blocked, review stage\)\. Neither that issue nor its subtasks or blockers have a decision waiting on you/);
   assert.match(note.body, /Your text was added to ACM-251 as a comment\./);
   assert.match(note.body, /`pch changes <issue> "…"`/);
   assert.match(note.body, /_Sent automatically by Paperclip Helper\._/);

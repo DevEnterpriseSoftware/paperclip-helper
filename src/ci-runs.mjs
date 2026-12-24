@@ -45,20 +45,25 @@
 // of the held issue to todo (a comment reopens it, and Paperclip clears the monitor),
 // so the wait is still known then.
 //
+// A long wait. A run can queue for a day behind others, so while GitHub says it is queued or
+// running (stillGoing) nothing here ends the wait early: the backstop is moved out before it
+// comes due, any number of times, the issue is looked at however long ago it was touched
+// (ciGoing, its record), and a hold is kept past the backstop's own timeout. A run that ended
+// cancelled with nothing newer to replace it (GitHub cancels a job after 24 hours in the queue)
+// is reported as that: nobody else will tell the agent.
+//
 // A second gate (CI_SECOND_GATES, second-gate.mjs). In a repository whose slow lanes run in a
 // second workflow that reports through a commit status, a run that passed is only half the
 // verdict. lookupRun reads the other half, so every check here sees one run: going while the
-// gate is open, then finished, green or red. The gate can stay open for days, so nothing here
-// ends that wait early: the backstop is moved out before it comes due, the issue is looked at
-// however long ago it was touched (ciGate, its record), and a hold is kept past the backstop's
-// own timeout. Such a run is never re-run: a new attempt may not be one the second workflow takes.
+// gate is open, then finished, green or red. The wait is the same whichever half is open. Such
+// a run is never re-run: a new attempt may not be one the second workflow takes.
 
 import { listIssues } from "./paperclip.mjs";
 import { ACTIVE_RUN, activeOn, agentMention, approvalWaitingOn, asleep, mapLimit, onIssue, pausedRefusal, ts, WATCHDOG_SIGNATURE } from "./util.mjs";
 import { pendingCards } from "./questions.mjs";
 import { prRefs } from "./stages.mjs";
 import { notesText } from "./quiet-notes.mjs";
-import { createSecondGate, gateReason, verdictOf } from "./second-gate.mjs";
+import { createSecondGate, finishedAtOf, gateReason, verdictOf } from "./second-gate.mjs";
 
 // Runs are referred to by id (11 digits today) or by URL. A bare number needs at
 // least 9 digits and a word that says it's a run, so a PR or issue number never
@@ -292,11 +297,12 @@ export function ciMessage({ run, jobs, reruns = 0, gate = null, replaced = null 
   const noVerdict = UNINFORMATIVE.has(conclusion);
   const when = (at) => new Date(at).toISOString().replace(/\.\d+Z$/, "Z");
   const red = gate?.state === "failure";
+  const cancelled = conclusion === "cancelled";
   const verdict = red
     ? `passed, but its second gate, \`${gate.context}\`, ${gate.missing ? "counts as" : `finished ${when(gate.at)} with`} **${gate.reported}**${gateReason(gate) ? `: ${gateReason(gate)}` : ""}. ${gate.url ?? ""}`
-    : `finished ${when(gate?.at ?? ts(run.updated_at))} with **${conclusion}**${gate ? `, and so did its second gate, \`${gate.context}\`` : ""}. ${run.html_url ?? ""}`;
+    : `finished ${when(finishedAtOf({ run, gate }))} with **${conclusion}**${gate ? `, and so did its second gate, \`${gate.context}\`` : ""}. ${run.html_url ?? ""}`;
   const lines = [
-    `the CI run you were waiting on has finished, and you haven't run on this issue since: ${label}${where ? ` on ${where}` : ""} ${verdict}`.trim(),
+    `the CI run you were waiting on ${cancelled ? "was cancelled without a verdict" : "has finished"}, and you haven't run on this issue since: ${label}${where ? ` on ${where}` : ""} ${verdict}`.trim(),
   ];
   if (replaced != null) lines.push("", `It replaced run ${replaced}, the one you named, on the same commit.`);
   const failed = failedJobs(jobs);
@@ -310,7 +316,7 @@ export function ciMessage({ run, jobs, reruns = 0, gate = null, replaced = null 
     conclusion === "success"
       ? "Please continue from where you were waiting on it (resubmit, or carry on with the next step)."
       : noVerdict
-        ? "It gave no verdict on the change. If you still need one, start it again (or a new run), and say which run you wait on; otherwise continue."
+        ? `It gave no verdict on the change${cancelled ? " (GitHub cancels a job that has queued for 24 hours, for one)" : ""}. If you still need one, start it again (or a new run), and say which run you wait on; otherwise continue.`
         : gate?.missing
           ? "The change has no verdict from its slow part, and none is coming for this run. Please look at that run, and get one (a new push starts both), or say why it isn't yours."
           : "Please look at the failed jobs and continue: fix what your change broke, or say why it isn't yours.",
@@ -365,7 +371,7 @@ const GUARDED = new Set(["todo", "in_progress"]);
 // How long a run a held issue waits on, seen still going, isn't asked about again.
 const HELD_RUN_TTL_MS = 60_000;
 const CI_LOOKBACK_MS = 3 * 24 * 60 * 60_000;
-const GATE_NOTED_EVERY_MS = 60 * 60_000;
+const GOING_NOTED_EVERY_MS = 60 * 60_000;
 const DEFAULT_BRANCH_TTL_MS = 60 * 60_000; // a renamed default branch is picked up within the hour
 const CONCURRENCY = 4;
 // Runner problems: other PRs' runs that failed the same way, looked for in the
@@ -373,10 +379,19 @@ const CONCURRENCY = 4;
 const RUNNER_LOOKBACK_MS = 24 * 60 * 60_000;
 const RUNNER_RUNS_READ = 12;
 const RUNNER_NOTE_EVERY_MS = 24 * 60 * 60_000;
-// Backstops the watchdog schedules for one run on one issue, at most: an agent that
-// keeps replacing the watchdog's monitor (or Paperclip that keeps refusing it) is
-// left alone after that.
+// How often a backstop for one run on one issue may be replaced, cleared or refused: an agent
+// that keeps replacing the watchdog's monitor (or Paperclip that keeps refusing it) is left
+// alone after that. One moved out, or that came due while the run was still going, isn't
+// counted. (raiseFromTodo: the moves out of todo for one run, counted the same way.)
 const BACKSTOPS_PER_RUN = 3;
+// Did the backstop in this record come due (rather than go before its time)?
+const cameDue = (rec, now) => {
+  const at = ts(rec?.monitor?.nextCheckAt);
+  return Boolean(at) && at <= now;
+};
+// GitHub says the run is queued or running, or its second gate is open. Not one whose gate can't
+// be read, nor one waiting for someone's approval on GitHub: those may need the agent.
+const stillGoing = (found) => found?.state === "running" && found.gate?.state !== "unread" && found.run.status !== "waiting";
 // The wake reason of a run Paperclip's disposition guard started (release.mjs's REPAIR_WAKE;
 // not imported, since release.mjs imports this file).
 const REPAIR_WAKE = "issue_disposition_repair";
@@ -498,20 +513,20 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
   // Every run the monitor's notes name is this one, or the older one it replaced.
   const watchesFound = (monitor, { run, replaced }) => watchesOnly(monitor, run) || (replaced != null && watchesOnly(monitor, { id: replaced }));
 
-  // The issue waits on a run whose second gate is open: noted, so that a wait longer than the
+  // The issue waits on a run still going, either half: noted, so that a wait longer than the
   // lookback isn't forgotten (recent). Written again once an hour, so the store keeps it too.
-  function gateOpen(issue, found) {
-    if (found?.gate?.state !== "pending") return;
-    const key = record.ciGate(issue);
+  function noteGoing(issue, found) {
+    if (!stillGoing(found)) return;
+    const key = record.ciGoing(issue);
     const run = `${found.repo}#${found.run.id}`;
     const prior = records.get(key);
-    if (prior?.run === run && now() - prior.at < GATE_NOTED_EVERY_MS) return;
+    if (prior?.run === run && now() - prior.at < GOING_NOTED_EVERY_MS) return;
     records.set(key, { count: 1, at: now(), run });
     state.touch();
   }
 
-  // Touched in the last few days, or seen waiting on an open second gate in them.
-  const recent = (issue) => now() - Math.max(ts(issue.updatedAt), records.get(record.ciGate(issue))?.at ?? 0) < CI_LOOKBACK_MS;
+  // Touched in the last few days, or seen waiting on a run still going in them.
+  const recent = (issue) => now() - Math.max(ts(issue.updatedAt), records.get(record.ciGoing(issue))?.at ?? 0) < CI_LOOKBACK_MS;
 
   // The repository's default branch, read from GitHub (never assumed) and kept
   // for an hour. When GitHub doesn't answer, the last answer if there is one,
@@ -552,6 +567,20 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
     const branch = await github.branch(repo, run.head_branch).catch(() => null);
     const sha = branch?.commit?.sha;
     return sha ? sha !== run.head_sha : null;
+  }
+
+  // Does the finished run say nothing about the change, with nothing to tell the agent? Skipped,
+  // waiting on approval, or cancelled because something newer replaced it: a push, or a newer run
+  // of the same workflow. One cancelled with nothing newer (its time in the queue ran out, say)
+  // is the end of the wait, and is told. While GitHub can't say which, it isn't.
+  async function saysNothing({ repo, run }) {
+    if (!UNINFORMATIVE.has(run.conclusion)) return false;
+    if (run.conclusion !== "cancelled" || (await headMoved(repo, run)) !== false) return true;
+    const q = new URLSearchParams({ branch: run.head_branch ?? "", per_page: "50", ...(run.event ? { event: run.event } : {}) });
+    const data = await github.request("GET", `/repos/${repo}/actions/runs?${q}`).catch(() => null);
+    if (!Array.isArray(data?.workflow_runs)) return true;
+    const workflow = (r) => r.workflow_id ?? r.path ?? r.name;
+    return data.workflow_runs.some((r) => Number(r.id) > Number(run.id) && workflow(r) === workflow(run));
   }
 
   // Re-runs the run's failed jobs when they are all known flaky, the run is still
@@ -702,7 +731,7 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
     for (const ref of cached.refs) {
       const r = await lookupRun(ref);
       if (r.state === "missing") continue;
-      if (r.state !== "finished") return gateOpen(issue, r);
+      if (r.state !== "finished") return noteGoing(issue, r);
       found = r;
       break;
     }
@@ -741,10 +770,10 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
       dispatchedOnDefault = run.head_branch === branch;
     }
     // Cancelled by a newer push, skipped, waiting on approval.
-    if (!dispatchedOnDefault && UNINFORMATIVE.has(run.conclusion)) return silent(`its conclusion, ${run.conclusion}, says nothing about the change`);
-    // With a second gate, when the gate reported: what the agent did before that, it did
-    // without the verdict, though the run itself was long green.
-    const finishedAt = gate ? gate.at : ts(run.updated_at);
+    if (!dispatchedOnDefault && (await saysNothing(found))) return silent(`its conclusion, ${run.conclusion}, says nothing about the change`);
+    // With a second gate, when the later of the two halves finished: what the agent did before
+    // that, it did without the verdict, though the other half was long done.
+    const finishedAt = finishedAtOf(found);
     full ??= await api.request("GET", `/api/issues/${issue.id}`).catch(() => null);
     if (!full) return;
     if (full.assigneeAgentId !== assignee) return silent("the issue changed hands", {}, { pull: false });
@@ -754,8 +783,10 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
     // else, is the agent's wait: it is cleared with the report, so nothing else will
     // notice the run finished. Report it now.
     const heldByMonitor = monitorDue && (isBackstop(monitor) || watchesFound(monitor, found));
-    // Otherwise give the agent's own monitor, or the agent, the stall window to notice.
-    if (!finishedAt || (!heldByMonitor && now() - finishedAt < stallMs)) return silent("finished less than the stall window ago", {}, { pull: false });
+    // Otherwise give the agent's own monitor, or the agent, the stall window to notice. A
+    // cancelled run gets it too: a new run may be about to replace it.
+    const cancelled = run.conclusion === "cancelled";
+    if (!finishedAt || ((!heldByMonitor || cancelled) && now() - finishedAt < stallMs)) return silent("finished less than the stall window ago", {}, { pull: false });
     const runs = await api.request("GET", `/api/issues/${issue.id}/runs`).catch(() => null);
     if (!Array.isArray(runs)) return;
     const active = runs.filter(activeOn(issue.id));
@@ -780,7 +811,8 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
     const since = startedRuns(runs).filter((r) => r.agentId === assignee && ts(r.startedAt ?? r.createdAt) >= finishedAt).map((r) => ts(r.startedAt ?? r.createdAt));
     const saw = sawRun(cached.mine, { id: run.id, replaced: older }, finishedAt, since.length ? Math.max(...since) : null);
     if (saw === "ran") return silent("the agent has run on the issue since it finished", {}, { pull: false });
-    if (saw === "commented") return silent("the agent commented after it finished", {}, { pull: false });
+    // A comment after a run was cancelled needn't mean it saw that: the backstop is brought forward.
+    if (saw === "commented") return silent("the agent commented after it finished", {}, { pull: cancelled });
     // A monitor still due that watches this very run would only wake the agent again
     // to find it finished: report now, and clear the monitor in the same step. One
     // that watches something else is left to fire. (Paperclip redacts a monitor's
@@ -940,9 +972,9 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
   // The CI run a held issue's agent waits on under the watchdog's backstop, for 7 and 22
   // before they release the hold (see the top of this file). The backstop on the policy
   // (Paperclip's settle leaves it there), else the watchdog's record of it (a comment
-  // that reopened the held issue to todo cleared the monitor, not the wait). Bounded by
-  // the backstop's own timeout: past it, the wait is over whatever CI says, except for a run
-  // whose second gate is open, which has no time limit.
+  // that reopened the held issue to todo cleared the monitor, not the wait). No time limit
+  // while GitHub says the run is going; past the backstop's own timeout the wait is over only
+  // when it can't say (outlasts).
   //   null                                  no such wait: release as usual
   //   { state: "running" | "unknown", ... } still going (unknown: GitHub didn't answer): 7
   //                                         keeps the hold, 22 releases it (ciHold, watchdog.mjs)
@@ -957,13 +989,12 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
     if (!recorded && !onPolicy) return null;
     const monitor = onPolicy ?? recorded.monitor;
     const over = expired(monitor);
-    if (over && !config.secondGates.length) return null;
     let ref = null;
     if (recorded) {
       const at = recorded.run.lastIndexOf("#");
       ref = { repo: recorded.run.slice(0, at), id: recorded.run.slice(at + 1) };
     } else ref = runRefs(onPolicy.notes)[0] ?? null;
-    if (!ref?.id || (over && !secondGate.covers(ref.repo))) return null;
+    if (!ref?.id) return null;
     // A run still going is read again at most once a minute (7 asks every tick).
     const seenKey = `${ref.repo ?? "*"}#${ref.id}`;
     const seen = heldRuns.get(seenKey);
@@ -973,8 +1004,8 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
       if (found.state === "running") heldRuns.set(seenKey, { found, at: now() });
       else heldRuns.delete(seenKey);
     }
-    gateOpen(issue, found);
-    if (over && !(await outlasts(issue, ref, found, recorded))) return null;
+    noteGoing(issue, found);
+    if (over && !outlasts(issue, found, recorded)) return null;
     if (found.state === "missing") return null;
     if (found.state === "unknown") return { state: "unknown", repo: ref.repo, run: { id: ref.id } };
     if (found.state === "finished" && !(await dispatchedOnDefaultBranch(found.repo, found.run)) && (await rerunFlaky(found, issue))) {
@@ -988,14 +1019,15 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
     return Boolean(until && until <= now());
   };
 
-  // Does a wait whose backstop has timed out go on? It does for a second gate: open, or its
-  // verdict just in; and while GitHub doesn't answer, when the gate was open last. The record
-  // of the backstop then gets a monitor that hasn't expired, for the release to put back
-  // (release.mjs heldBackstop).
-  async function outlasts(issue, ref, found, recorded) {
-    if (found.state === "unknown") return now() - (records.get(record.ciGate(issue))?.at ?? 0) < CI_LOOKBACK_MS;
-    if (!found.gate || found.gate.state === "unread") return false;
-    if (found.state === "running" && backstopMs && !config.dryRun && (!recorded || expired(recorded.monitor))) {
+  // Does a wait whose backstop has timed out go on? It does while the run is going, and when
+  // it has just finished, for its report; and while GitHub doesn't answer, when the run was
+  // going last. The record of the backstop then gets a monitor that hasn't expired, for the
+  // release to put back (release.mjs heldBackstop).
+  function outlasts(issue, found, recorded) {
+    if (found.state === "unknown") return now() - (records.get(record.ciGoing(issue))?.at ?? 0) < CI_LOOKBACK_MS;
+    if (found.state === "finished") return true;
+    if (!stillGoing(found)) return false;
+    if (backstopMs && !config.dryRun && (!recorded || expired(recorded.monitor))) {
       records.set(record.ciBackstop(issue), {
         ...(recorded ?? { count: 1, agentId: issue.assigneeAgentId, replaced: false }), at: now(), run: `${found.repo}#${found.run.id}`,
         monitor: backstopMonitor({ run: found.run, now: now(), backstopMs, attemptCount: monitorAttempts(issue) }),
@@ -1017,7 +1049,7 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
     const agent = await agentFor(issue.assigneeAgentId, agents).catch(() => null);
     if (!agent) return null;
     const onDefault = await dispatchedOnDefaultBranch(repo, run);
-    if (!onDefault && UNINFORMATIVE.has(run.conclusion)) return null;
+    if (!onDefault && (await saysNothing(found))) return null;
     const runnerIssue = await runnerProblem(found, companyId);
     if (!runnerIssue && !onDefault && (await headMoved(repo, run)) === true) return null;
     const backstopKey = record.ciBackstop(issue);
@@ -1104,11 +1136,11 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
   }
 
   //
-  // Except where a second gate can hold the wait open for days: there the backstop is moved
-  // out before it comes due, so an issue whose backstop has less than half its time left is
-  // looked at again once per stall window (or an eighth of the backstop), changed or not.
+  // Except that the backstop is moved out before it comes due while its run is still going: an
+  // issue whose backstop has less than half its time left is looked at again once per stall
+  // window (or an eighth of the backstop), changed or not.
   const comesDue = (monitor) => ts(monitor?.nextCheckAt) - now() < backstopMs / 2;
-  const mayMoveOut = (mine) => Boolean(mine?.run && secondGate.covers(mine.run.slice(0, mine.run.lastIndexOf("#"))) && comesDue(mine.monitor));
+  const mayMoveOut = (mine) => Boolean(mine?.run && !mine.left && comesDue(mine.monitor));
 
   async function backstopIssue(issue, agents, companyId) {
     const seen = backstopSeen.get(issue.id);
@@ -1136,6 +1168,7 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
         if (full.executionBlocker && ["blocked", "todo"].includes(full.status) && full.assigneeAgentId === mine.agentId && !full.assigneeUserId) return settle();
       }
       if (mine && !(await tidyBackstop(issue, key, issue.status !== "in_progress" ? `the issue is ${issue.status}` : "the issue changed hands", full))) return;
+      if (mine && cameDue(mine, now())) uncountRaise(issue, mine.run);
       if (issue.status === "todo") raise = true;
       else if (issue.status !== "in_progress") return settle();
       mine = undefined; // gone with the previous owner's backstop; the new owner may wait on CI too
@@ -1166,14 +1199,14 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
       break;
     }
     if (!found || found.state !== "running") return settle();
-    gateOpen(issue, found);
+    noteGoing(issue, found);
     const { run } = found;
     const runKey = `${found.repo}#${run.id}`;
     const pending = monitorPending(monitor, now());
     let replaced = false;
-    let movedOut = false; // the backstop standing, moved out: its run's second gate is still open
+    let movedOut = false; // the backstop standing, moved out: its run is still going
     if (pending && isBackstop(monitor)) {
-      movedOut = watchesOnly(monitor, run) && found.gate?.state === "pending" && comesDue(monitor);
+      movedOut = watchesOnly(monitor, run) && stillGoing(found) && comesDue(monitor);
       if (watchesOnly(monitor, run) && !movedOut) {
         // Already standing (a restart forgot the record: take it up again).
         if (!mine || mine.run !== runKey) {
@@ -1188,23 +1221,30 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
       if (!(agentCiMonitor(monitor, run) || watchesFound(monitor, found)) || !polls(monitor, now(), backstopMs) || !full.executionPolicy?.monitor) return settle();
       replaced = true;
     }
-    // Counted afresh once the wait is on the gate: the first run's backstops may have fired.
-    const onGate = Boolean(found.gate);
-    const count = mine?.run === runKey && Boolean(mine.onGate) === onGate ? (mine.count ?? 0) : 0;
-    const extra = { issue: issue.identifier ?? issue.id, agent: agent.name, repo: found.repo, run: run.id, ...(replaced ? { replaced: "the agent's polling monitor" } : {}) };
-    if (count >= BACKSTOPS_PER_RUN && !movedOut) {
-      if (count === BACKSTOPS_PER_RUN) {
-        records.set(key, { ...mine, count: count + 1, at: now() });
-        state.touch();
-        log.warn("watchdog: the CI backstop monitor keeps being replaced or refused; the issue is left to Paperclip", extra);
-      }
+    // What became of this run's last backstop: moved out here, refused (counted then), come due
+    // while the run was still going (not counted), or gone before its time: the agent replaced
+    // or cleared it.
+    const last = mine?.run === runKey ? mine : null;
+    if (last?.left && !movedOut) return settle();
+    const fired = Boolean(last && !last.notSet && cameDue(last, now()));
+    const wiped = Boolean(last && !last.notSet && !fired && !movedOut);
+    const lost = { wiped: (last?.wiped ?? 0) + (wiped ? 1 : 0), refused: last?.refused ?? 0 };
+    const previous = !last || movedOut ? null : fired ? "came due while the run was still going" : wiped ? "replaced or cleared" : "refused by Paperclip";
+    const extra = {
+      issue: issue.identifier ?? issue.id, agent: agent.name, repo: found.repo, run: run.id,
+      ...(replaced ? { replaced: "the agent's polling monitor" } : {}), ...(previous ? { previous } : {}),
+    };
+    if (lost.wiped + lost.refused >= BACKSTOPS_PER_RUN && !movedOut) {
+      records.set(key, { ...last, ...lost, at: now(), left: true });
+      state.touch();
+      log.warn("watchdog: the CI backstop monitor keeps being replaced or refused; the issue is left to Paperclip", { ...extra, timesReplaced: lost.wiped, timesRefused: lost.refused });
       return settle();
     }
     if (config.dryRun) {
       const seenKey = `${key}:${runKey}`;
       if (!dryRunSeen.has(seenKey)) {
         dryRunSeen.add(seenKey);
-        log(movedOut ? "watchdog: would move the CI backstop monitor out: the run's second gate is still open (dry run)" : "watchdog: would schedule a CI backstop monitor (dry run)", extra);
+        log(movedOut ? `watchdog: would move the CI backstop monitor out: ${whatIsGoing(found)} (dry run)` : "watchdog: would schedule a CI backstop monitor (dry run)", extra);
       }
       return settle();
     }
@@ -1216,10 +1256,8 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
     const next = backstopMonitor({ run, now: now(), backstopMs, attemptCount: monitorAttempts(fresh), replaced });
     if (movedOut) next.notes = monitor.notes;
     const before = records.get(key);
-    records.set(key, {
-      count: movedOut ? Math.max(count, 1) : count + 1, at: now(), run: runKey, agentId: assignee,
-      replaced: replaced || (mine?.run === runKey && Boolean(mine?.replaced)), monitor: next, ...(onGate ? { onGate } : {}),
-    });
+    const rec = { count: 1, at: now(), run: runKey, agentId: assignee, replaced: replaced || Boolean(last?.replaced), monitor: next, ...lost };
+    records.set(key, rec);
     state.touch();
     try {
       await api.request("PATCH", `/api/issues/${issue.id}`, { executionPolicy: { ...(fresh.executionPolicy ?? {}), monitor: next } });
@@ -1231,19 +1269,32 @@ export function createCiRunsCheck({ ctx, records, state, stats, dryRunSeen, reco
         settle();
       }
       if (pausedRefusal(err)) {
-        if (!movedOut) records.set(key, { ...records.get(key), count }); // a paused task: not a try used up
+        if (!movedOut) records.set(key, { ...rec, notSet: true }); // a paused task: not a try used up
         log.debug("watchdog: the issue is paused; CI backstop postponed", extra);
         return;
       }
+      if (!movedOut) records.set(key, { ...rec, refused: lost.refused + 1, notSet: true });
       log.warn("watchdog: Paperclip refused the CI backstop monitor", { ...extra, error: err.message });
       return;
     }
     if (movedOut) {
-      log("watchdog: moved the CI backstop monitor out: the run's second gate is still open", { ...extra, gate: found.gate.context, nextCheckAt: next.nextCheckAt });
+      log(`watchdog: moved the CI backstop monitor out: ${whatIsGoing(found)}`, { ...extra, ...(found.gate ? { gate: found.gate.context } : { status: run.status }), nextCheckAt: next.nextCheckAt });
       return;
     }
     stats.ciBackstops = (stats.ciBackstops ?? 0) + 1;
     log("watchdog: scheduled a CI backstop monitor", { ...extra, nextCheckAt: next.nextCheckAt, maxAttempts: next.maxAttempts ?? null });
+  }
+
+  const whatIsGoing = (found) => (found.gate ? "the run's second gate is still open" : "the run is still going");
+
+  // The backstop of an issue moved out of todo for this run came due while it stood: the
+  // agent's move back to todo after that isn't one of the three raiseFromTodo allows.
+  function uncountRaise(issue, runKey) {
+    const key = record.ciRaise(issue, runKey);
+    const raised = records.get(key);
+    if (!raised?.count || raised.count > BACKSTOPS_PER_RUN) return;
+    records.set(key, { ...raised, count: raised.count - 1 });
+    state.touch();
   }
 
   // An agent that opened a PR, named its CI run and ended its run with the issue still in

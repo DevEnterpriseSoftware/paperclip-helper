@@ -449,6 +449,8 @@ test("runs not dispatched on the default branch keep the head-moved, re-run and 
           env.gh.repos["org/app"] = { default_branch: "main" };
           Object.assign(run, { event, head_branch: branch, pull_requests: event === "pull_request" ? [{ number: 188 }] : [] });
           const sha = scenario === "moved" ? "newer000" : run.head_sha;
+          // Cancelled by a newer run of the same workflow on the branch, which replaced it.
+          if (scenario === "cancelled") env.gh.runs["org/app"][run.id + 1] = { ...run, id: run.id + 1, status: "in_progress", conclusion: null };
           env.gh.branches["org/app"] = { [branch]: { commit: { sha } } };
           env.gh.pulls["org/app"] = [{ number: 188, state: "open", head: { sha }, base: { ref: "main" } }];
 

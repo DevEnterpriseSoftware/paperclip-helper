@@ -95,6 +95,11 @@ export const gateReason = (gate) => (gate.missing ? gate.missing : gate.descript
 // A finished run's verdict: the gate's when it has one, else its own conclusion.
 export const verdictOf = ({ run, gate }) => gate?.state ?? run.conclusion ?? null;
 
+// When the CI finished: once both halves had. The gate usually reports last, but a second
+// workflow with nothing to run for the commit reports within a minute, hours before the first
+// run's own lanes are through.
+export const finishedAtOf = ({ run, gate }) => Math.max(ts(run.updated_at), gate?.at ?? 0);
+
 export function createSecondGate({ gates = [], github, log, now = () => Date.now(), source = "watchdog" }) {
   const refused = new Set(); // repositories whose statuses the token may not read, warned once until it can
 
@@ -131,7 +136,18 @@ export function createSecondGate({ gates = [], github, log, now = () => Date.now
     return rows.reduce((a, b) => (a && Number(a.id) > Number(b.id) ? a : b), null);
   }
 
-  async function verdict(repo, gate, run) {
+  // What the second run has published for this run, whatever the run itself is doing: the gate
+  // as in resolve(), but only ever red for a status that says so, never for a missing one. For a
+  // PR the merge queue dropped (merge-queue.mjs), where a red status explains the drop although
+  // the run hasn't finished. null when the run has no gate, or nothing is published and no
+  // second run that wrote a status is still open.
+  async function published(repo, run) {
+    const gate = gateFor(gates, repo, run);
+    const read = gate && (await verdict(repo, gate, run, { publishedOnly: true }));
+    return read ? { context: gate.context, ...read } : null;
+  }
+
+  async function verdict(repo, gate, run, { publishedOnly = false } = {}) {
     let own;
     try {
       own = await ownStatus(repo, gate, run);
@@ -154,6 +170,7 @@ export function createSecondGate({ gates = [], github, log, now = () => Date.now
     // Pending, or nothing published: open for as long as a second run of this run is, and for
     // 10 minutes after.
     if (own && own.second.status !== "completed") return { state: "pending" };
+    if (publishedOnly) return null;
     const doneAt = Math.max(ts(run.updated_at), ts(own?.second.updated_at));
     if (!doneAt || now() < doneAt + GRACE_MS) return { state: "pending" };
     const others = await secondRuns(repo, gate, run);
@@ -212,6 +229,7 @@ export function createSecondGate({ gates = [], github, log, now = () => Date.now
     covers: (repo) => Boolean(gateOf(gates, repo)),
     contextOf: (repo) => gateOf(gates, repo)?.context ?? null,
     resolve,
+    published,
   };
 }
 

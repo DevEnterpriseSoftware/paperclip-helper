@@ -413,3 +413,18 @@ test("an agent that keeps putting the issue back in todo while the run goes: rai
   assert.equal(policyPatches(env, w.issue).length, 3);
   assert.equal(env.logs.filter((l) => l.msg === "watchdog: an issue keeps going back to todo while its CI run goes, or Paperclip keeps refusing the move; it is left to Paperclip").length, 1);
 });
+
+test("back in todo after its backstop came due while the run was still going: raised again, however often", async (t) => {
+  const env = await watchdogEnv(t);
+  const w = openedPr(env);
+  for (let i = 0; i < 5; i += 1) {
+    await env.watchdog.tick();
+    assert.equal(w.issue.status, "in_progress", `raise ${i + 1}`);
+    // The Helper was down when the monitor fired: the agent found CI still going, and left the issue in todo again.
+    env.later(6 * 60 + 1);
+    const at = new Date(env.clock.now).toISOString();
+    Object.assign(w.issue, { status: "todo", executionPolicy: null, executionState: { monitor: { status: "triggered", nextCheckAt: null } }, updatedAt: at });
+    env.db.comments.push({ issueId: w.issue.id, identifier: w.issue.identifier, authorAgentId: w.dana.id, createdAt: at, body: `Still waiting on ${RUN_URL}.` });
+  }
+  assert.equal(env.logs.filter((l) => l.level === "warn").length, 0);
+});

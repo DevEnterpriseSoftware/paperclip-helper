@@ -293,19 +293,223 @@ test("a newer run named moves the backstop to it; the issue moving to review cle
   assert.ok(!env.state.nudges.has(`ci-backstop:${issue.id}`));
 });
 
+// The agent's own update sends the policy it read before the backstop: the monitor is gone.
+function wipe(env, issue) {
+  issue.executionPolicy = { stages: issue.executionPolicy.stages };
+  issue.executionState = { monitor: { ...issue.executionState?.monitor, status: "cleared", clearReason: "manual", nextCheckAt: null } };
+  issue.updatedAt = new Date(env.clock.now + 1000).toISOString();
+}
+
 test("a backstop an agent keeps wiping is put back a few times, then left to Paperclip with one warning", async (t) => {
   const env = await watchdogEnv(t);
   const { issue } = waitingOnCi(env);
   for (let i = 0; i < 6; i += 1) {
     await env.watchdog.tick();
-    // The agent's own update sends the policy it read before the backstop: the monitor is gone.
-    issue.executionPolicy = { stages: issue.executionPolicy.stages };
-    issue.executionState = { monitor: { ...issue.executionState?.monitor, status: "cleared", clearReason: "manual", nextCheckAt: null } };
-    issue.updatedAt = new Date(Date.now() + i * 1000).toISOString();
+    wipe(env, issue);
     env.later(1);
   }
   assert.equal(monitorPatches(env.db, issue).length, 3);
+  const warned = env.logs.filter((l) => /keeps being replaced or refused/.test(l.msg));
+  assert.equal(warned.length, 1);
+  assert.deepEqual([warned[0].timesReplaced, warned[0].timesRefused], [3, 0], "which of the two it was");
+});
+
+test("a backstop Paperclip keeps refusing is tried three times, and the warning says that it was refused", async (t) => {
+  const env = await watchdogEnv(t);
+  const { issue } = waitingOnCi(env);
+  for (let i = 0; i < 6; i += 1) {
+    env.fake.fail("PATCH", `/api/issues/${issue.id}`, 422);
+    await env.watchdog.tick();
+    env.later(1);
+  }
+  assert.equal(monitorOf(issue), null);
+  assert.equal(env.logs.filter((l) => l.msg === "watchdog: Paperclip refused the CI backstop monitor").length, 3);
+  const warned = env.logs.filter((l) => /keeps being replaced or refused/.test(l.msg));
+  assert.equal(warned.length, 1);
+  assert.deepEqual([warned[0].timesReplaced, warned[0].timesRefused], [0, 3]);
+});
+
+// ---------------------------------------------------------------- a run that queues for longer than the backstop
+
+const HOUR = 60;
+const monitorOf = (issue) => (issue.executionState?.monitor?.status === "scheduled" ? issue.executionPolicy?.monitor ?? null : null);
+const MOVED = "watchdog: moved the CI backstop monitor out: the run is still going";
+
+// Paperclip fires the monitor: stripped from the policy, its attempt counted, and the agent run,
+// which finds the CI run still queued and ends without another word.
+function fire(env, { carla, issue }) {
+  const at = new Date(env.clock.now).toISOString();
+  const { monitor: _fired, ...policy } = issue.executionPolicy;
+  issue.executionPolicy = policy;
+  issue.monitorAttemptCount = (issue.monitorAttemptCount ?? 0) + 1;
+  issue.executionState = { ...issue.executionState, monitor: { ...issue.executionState.monitor, status: "triggered", nextCheckAt: null, attemptCount: issue.monitorAttemptCount } };
+  env.db.issueRuns[issue.id].unshift({ runId: uuid(), agentId: carla.id, status: "succeeded", createdAt: at, startedAt: at, finishedAt: at });
+  issue.updatedAt = at;
+}
+
+test("a run queued for 30 hours: one backstop stands the whole time, moved out before it comes due; nobody is woken, and the report comes at the end", async (t) => {
+  const env = await watchdogEnv(t);
+  env.db.dispositionGuard = true;
+  const { issue, run } = waitingOnCi(env);
+  await env.watchdog.tick();
+  for (let i = 0; i < 30 * 4; i += 1) {
+    env.later(15);
+    if (i === 100) run.status = "in_progress";
+    await env.watchdog.tick();
+    assert.ok(Date.parse(monitorOf(issue)?.nextCheckAt) > env.clock.now + 15 * 60_000, `after ${(i + 1) / 4} hours`);
+  }
+  assert.equal(helperComments(env.db, issue).length, 0);
+  assert.equal((env.db.dispositionRepairs ?? []).length, 0);
+  assert.equal(env.logs.filter((l) => l.level === "warn").length, 0);
+  const moved = env.logs.filter((l) => l.msg === MOVED);
+  assert.ok(moved.length > 6 && moved.length < 15, `every few hours, not every tick (${moved.length})`);
+  assert.equal(moved[0].status, "queued");
+  assert.equal(moved.at(-1).status, "in_progress");
+  assert.equal(env.watchdog.stats.ciBackstops, 1, "one backstop");
+  finish(env, run);
+  env.later(4);
+  await env.watchdog.tick();
+  assert.equal(helperComments(env.db, issue).length, 1);
+});
+
+test("the Helper restarted in the middle of a long wait goes on moving the backstop out, also when it forgot the record", async (t) => {
+  for (const forgot of [false, true]) {
+    const env = await watchdogEnv(t);
+    const { issue } = waitingOnCi(env);
+    let watchdog = env.watchdog;
+    await watchdog.tick();
+    for (let h = 0; h < 30; h += 1) {
+      env.later(HOUR);
+      if (h % 7 === 3) {
+        if (forgot) env.state.nudges.delete(`ci-backstop:${issue.id}`);
+        watchdog = createWatchdog(env.ctx, env.state);
+      }
+      await watchdog.tick();
+      assert.ok(Date.parse(monitorOf(issue)?.nextCheckAt) > env.clock.now + HOUR * 60_000, `hour ${h}${forgot ? ", record forgotten" : ""}`);
+    }
+    assert.equal(helperComments(env.db, issue).length, 0);
+    assert.equal(env.logs.filter((l) => l.level === "warn").length, 0);
+  }
+});
+
+test("a backstop that came due while the run was still going (the Helper was down) isn't one replaced or refused: set again, however often", async (t) => {
+  const env = await watchdogEnv(t);
+  const w = waitingOnCi(env);
+  for (let i = 0; i < 5; i += 1) {
+    await env.watchdog.tick();
+    assert.ok(monitorOf(w.issue), `backstop ${i + 1}`);
+    env.later(6 * HOUR + 1);
+    fire(env, w);
+  }
+  assert.equal(env.logs.filter((l) => l.level === "warn").length, 0);
+  assert.equal(env.logs.filter((l) => l.msg === "watchdog: scheduled a CI backstop monitor").at(-1).previous, "came due while the run was still going");
+  // One wiped after that counts from the start.
+  for (let i = 0; i < 5; i += 1) {
+    await env.watchdog.tick();
+    wipe(env, w.issue);
+    env.later(1);
+  }
   assert.equal(env.logs.filter((l) => /keeps being replaced or refused/.test(l.msg)).length, 1);
+});
+
+test("a run waiting for someone's approval on GitHub isn't queued or running: its backstop isn't moved out, and wakes the agent", async (t) => {
+  const env = await watchdogEnv(t);
+  const { issue } = waitingOnCi(env, { runStatus: "waiting" });
+  await env.watchdog.tick();
+  const { nextCheckAt } = monitorOf(issue);
+  for (let h = 0; h < 5; h += 1) {
+    env.later(HOUR);
+    await env.watchdog.tick();
+  }
+  assert.equal(monitorOf(issue).nextCheckAt, nextCheckAt);
+});
+
+test("WATCHDOG_KEEP_HOLDS_FOR_CI: a hold is kept past the backstop's own timeout while the run goes, and released with its report", async (t) => {
+  const env = await watchdogEnv(t, { WATCHDOG_KEEP_HOLDS_FOR_CI: "true" });
+  env.db.simulateWakes = true;
+  const w = waitingOnCi(env);
+  await env.watchdog.tick();
+  holdBehindSuppressedRepair(env, w);
+  for (let h = 0; h < 30; h += 1) {
+    env.later(HOUR);
+    if (h === 20) env.gh.fail["GET run"] = 502; // GitHub not answering for an hour ends no wait
+    if (h === 21) delete env.gh.fail["GET run"];
+    await env.watchdog.tick();
+    assert.equal((env.db.resolutions ?? []).length, 0, `hour ${h}`);
+  }
+  finish(env, w.run, "failure");
+  env.later(5);
+  await env.watchdog.tick();
+  assert.equal(env.db.resolutions.length, 1);
+  assert.equal(helperComments(env.db, w.issue).length, 1);
+  assert.equal(wakesOf(env, w).length, 1);
+});
+
+// ---------------------------------------------------------------- a run that ended cancelled
+
+// Carla's run was cancelled after a day in the queue. Her PR is open, on the run's commit.
+function cancelledAfterADay(env, { headSha = "c0de12341", ...options } = {}) {
+  const w = waitingOnCi(env, options);
+  Object.assign(w.run, { event: "pull_request", path: ".github/workflows/ci.yml" });
+  env.gh.pulls["org/app"] = [{ number: 188, state: "open", head: { ref: "acm-192", sha: headSha }, base: { ref: "main" } }];
+  return w;
+}
+
+test("a run cancelled after 24 hours in the queue, with no newer run: the agent is told once that it was cancelled without a verdict", async (t) => {
+  const env = await watchdogEnv(t);
+  const { issue, run } = cancelledAfterADay(env);
+  for (let h = 0; h < 24; h += 1) {
+    await env.watchdog.tick();
+    env.later(HOUR);
+  }
+  finish(env, run, "cancelled");
+  env.later(1);
+  await env.watchdog.tick();
+  assert.equal(helperComments(env.db, issue).length, 0, "a new run may still be on its way");
+  for (let i = 0; i < 4; i += 1) {
+    env.later(4);
+    await env.watchdog.tick();
+  }
+  const [report, ...more] = helperComments(env.db, issue);
+  assert.equal(more.length, 0, "once");
+  assert.match(report.body, /the CI run you were waiting on was cancelled without a verdict, and you haven't run on this issue since: ci run 30498202022 on `acm-192`/);
+  assert.match(report.body, /GitHub cancels a job that has queued for 24 hours/);
+  assert.match(report.body, /start it again/);
+  assert.doesNotMatch(report.body, /fix what your change broke/);
+  assert.equal(env.gh.reruns.length, 0);
+});
+
+test("a cancelled run says nothing when a newer run or push replaced it, or GitHub can't tell", async (t) => {
+  for (const variant of ["newer run", "newer push", "PR closed", "GitHub not answering"]) {
+    const env = await watchdogEnv(t);
+    const { issue, run } = cancelledAfterADay(env, variant === "newer push" ? { headSha: "newer000" } : {});
+    if (variant === "newer run") env.gh.runs["org/app"][run.id + 10] = { ...run, id: run.id + 10, status: "in_progress", conclusion: null, created_at: minutesAgo(1) };
+    if (variant === "PR closed") env.gh.pulls["org/app"][0].state = "closed";
+    if (variant === "GitHub not answering") env.gh.fail["GET pull 188"] = 502;
+    // Another workflow's newer run on the branch is no replacement for this one.
+    env.gh.runs["org/app"][run.id + 20] = { ...run, id: run.id + 20, path: ".github/workflows/docs.yml", status: "completed", conclusion: "success", created_at: minutesAgo(1) };
+    finish(env, run, "cancelled");
+    for (let i = 0; i < 4; i += 1) {
+      await env.watchdog.tick();
+      env.later(4);
+    }
+    assert.equal(helperComments(env.db, issue).length, 0, variant);
+  }
+});
+
+test("a hold on an issue whose run was cancelled, with no newer run, is released with that said", async (t) => {
+  const env = await watchdogEnv(t, { WATCHDOG_KEEP_HOLDS_FOR_CI: "true" });
+  env.db.simulateWakes = true;
+  const w = cancelledAfterADay(env);
+  await env.watchdog.tick();
+  holdBehindSuppressedRepair(env, w);
+  env.later(4);
+  await env.watchdog.tick();
+  finish(env, w.run, "cancelled");
+  env.later(4);
+  await env.watchdog.tick();
+  assert.equal(env.db.resolutions.length, 1);
+  assert.match(helperComments(env.db, w.issue)[0].body, /was cancelled without a verdict/);
 });
 
 // Paperclip holds the issue behind the disposition repair it had scheduled when Carla's

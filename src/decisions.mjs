@@ -1,16 +1,17 @@
 // Decisions: where the relay records what you did on a pull request.
 //
 // A PR names one or more Paperclip issues (identifiers.mjs). resolveTarget() finds
-// the one whose approval is waiting on you; decide() records your approval or
-// changes requested there, or, when no issue is waiting on you, keeps your text as
-// a comment and says why it wasn't a decision. The relay (relay.mjs) calls these for
+// the PR's own issue, or the subtask or blocker of it whose approval is waiting on
+// you; decide() records your approval or changes requested there, or, when none is
+// waiting on you, keeps your text as a comment and says why it wasn't a decision. An
+// issue the PR only mentions is never decided. The relay (relay.mjs) calls these for
 // merges, reviews and PR comments; the conflict sweep (conflicts.mjs) and the
 // merge-queue handler (merge-queue.mjs) to send a PR back to its agent.
 //
 // What the helper sends on its own (a conflict send-back, a failed merge-queue
 // check) goes only to the PR's owner: resolveOwner() finds it, and decide() with
-// `automatic: true` checks it again before writing anything. The walk above is for
-// your own decisions, where any issue waiting on you is a fair place to record them.
+// `automatic: true` checks it again before writing anything: never a subtask or a
+// blocker, which the walk above reaches for your own decisions.
 //
 // decide() returns { identifier, action, status, ... } and, when nothing was
 // recorded as a decision, a `code`:
@@ -20,6 +21,10 @@
 //                   as a comment on the first one
 //   "ambiguous"     several wait on you and none lists this PR (`waitingOn`): your
 //                   text went in as a comment, and nothing was decided
+//   "untied"        nothing says which of the issues it mentions the PR belongs to:
+//                   your text went in as a comment on the first one
+//   "open-pr"       an approval for an issue that lists another PR, still open
+//                   (`openPrs`): your text went in as a comment
 //   "not-owner"     an automatic notice for an issue that doesn't own the PR:
 //                   nothing was written
 //   "blocked"       an automatic change request for an issue with an open blocker
@@ -30,7 +35,7 @@
 import { approvalWaitingOn, DECISION_STATUS, prLabel, RELAYED_SIGNATURE, signed, ts } from "./util.mjs";
 import { issueActivity, prRefs, stagesWipe } from "./stages.mjs";
 import { appendNote, notesText } from "./quiet-notes.mjs";
-import { titleIdentifier } from "./identifiers.mjs";
+import { findIdentifiers, titleIdentifier } from "./identifiers.mjs";
 
 // Stages a single merge may approve after the first, when each is waiting on you.
 const MAX_CHAINED_STAGES = 3;
@@ -148,6 +153,20 @@ export function isWorkProductOf(wp, pr) {
     String(wp.externalId ?? "").toLowerCase() === `${repo}#${number}`
   );
 }
+
+// The pull request a work product records, as { repo, number }, or null: by the same three
+// forms.
+export function workProductPr(wp) {
+  if (wp?.type !== "pull_request") return null;
+  const m = String(wp.url ?? "").match(/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)/i) ?? String(wp.externalId ?? "").match(/^([\w.-]+\/[\w.-]+)#(\d+)$/);
+  const [repo, number] = m ? [m[1], m[2]] : [wp.metadata?.repo, wp.metadata?.number];
+  return repo && Number(number) ? { repo: String(repo).toLowerCase(), number: Number(number) } : null;
+}
+
+// Without GitHub's word on a PR, what its work product says: its metadata's state, which
+// Paperclip doesn't always refresh, or its status, which only agents update.
+const CLOSED_PR = new Set(["merged", "closed", "archived", "failed"]);
+const closedByRecord = (wp) => CLOSED_PR.has(wp?.metadata?.state) || CLOSED_PR.has(wp?.status);
 
 // What a hand-off says about the merge, read as a statement. Agents often write the
 // keep-open marker as a field of their hand-off template and answer it: "Merge does not
@@ -270,9 +289,18 @@ export function decisionNote({ kind, asked, result, identifiers, prefixLabel = "
   } else if (result?.code === "ambiguous") {
     lines.push(`${result.waitingOn.join(", ")} all wait on you, and none of them lists this PR, so the relay didn't guess.`);
     copied = true;
+  } else if (result?.code === "untied") {
+    lines.push(`This PR names ${named}, and nothing says which one it belongs to: its title and branch name none, and none of them lists this PR as a work product. The relay didn't guess.`);
+    copied = true;
+  } else if (result?.code === "open-pr") {
+    lines.push(`${target} lists another pull request that is still open (${result.openPrs.join(", ")}). Merging the last one approves it.`);
+    copied = true;
   } else if (result?.code === "not-waiting") {
     const where = [result.status, result.stageType ? `${result.stageType} stage` : null].filter(Boolean).join(", ");
-    lines.push(`This PR names ${named}. None of those issues, their subtasks or their blockers has a decision waiting on you, so the relay used the first one, ${target}${where ? ` (${where})` : ""}.`);
+    lines.push(
+      `This PR names ${named}, and belongs to ${target}${where ? ` (${where})` : ""}. Neither that issue nor its subtasks or blockers have a decision waiting on you that this PR settles.` +
+        `${result.passedOver?.length ? ` Passed over, for a pull request of its own: ${result.passedOver.join(", ")}.` : ""}`,
+    );
     copied = true;
   } else {
     lines.push(`The relay did \`${result?.action ?? "nothing"}\`${target ? ` on ${target}` : ""}${result?.reason ? `: ${result.reason}` : ""}.`);
@@ -286,23 +314,110 @@ export function decisionNote({ kind, asked, result, identifiers, prefixLabel = "
   return lines.join("\n");
 }
 
-export function createDecisions(ctx) {
+// `github`: to read whether another PR of an issue is still open (without it, its work
+// product says).
+export function createDecisions(ctx, { github = null } = {}) {
   const { config, api, log } = ctx;
 
-  // A PR can name the parent issue (its title and branch come from the parent's
-  // workspace) while the review and approval stages sit on a child issue. So look
-  // at every issue the PR names, plus their subtasks, and pick the one whose
-  // approval is waiting on you. When none of those is waiting, look further: at
-  // the issues blocking them and at deeper subtasks (a PR that names a blocked
-  // issue while the work in review is its blocker). With several waiting, prefer
-  // one that records this PR as a work product; if none does, decide nothing and
-  // comment. With none waiting, the first issue the PR names gets a comment.
-  // `own: true` looks only at the PR's own issue, the first one it names (title,
-  // then branch, then body), and that issue's subtasks: where a PR's link goes. A
-  // blocker, or another issue the body mentions, may be the right place for your
-  // merge decision, but a link there shows the PR as that issue's.
+  // Only "no such issue" (or not one this key may see) means not found. Anything
+  // else (Paperclip down, a revoked key) fails the delivery, so GitHub's Redeliver
+  // can try again, rather than losing the decision as "no issue found".
+  const missing = (fallback) => (err) => {
+    if (err?.status === 404 || err?.status === 403) return fallback;
+    throw err;
+  };
+  const get = (ref) => api.request("GET", `/api/issues/${encodeURIComponent(ref)}`).catch(missing(null));
+  const label = (issue) => issue.identifier ?? issue.id;
+
+  // What says whose the PR is, for resolveTarget() and resolveOwner(): the issues it names, in
+  // order (`named`); those of them and their subtasks that list it as a work product
+  // (`holders`); the one its title starts with; and the one whose workspace branch is its head
+  // branch. `strict`: a failed read of the work products fails, rather than counting as none.
+  // null when none of the issues it names exists.
+  async function claims(pr, identifiers, { strict = false } = {}) {
+    const candidates = new Map(); // id → issue
+    const named = [];
+    for (const identifier of identifiers) {
+      const issue = await get(identifier);
+      if (!issue?.id || candidates.has(issue.id)) continue;
+      candidates.set(issue.id, issue);
+      named.push(issue);
+    }
+    if (!named.length) return null;
+    const companyId = named[0].companyId ?? null;
+    for (const issue of named) {
+      const rows = await api
+        .request("GET", `/api/companies/${issue.companyId}/issues?parentId=${issue.id}&limit=100`)
+        .catch(missing([]));
+      for (const row of Array.isArray(rows) ? rows : []) {
+        if (candidates.size >= MAX_RELATED_ISSUES) break;
+        if (row?.id && !candidates.has(row.id)) candidates.set(row.id, row);
+      }
+    }
+    const holders = [];
+    for (const issue of candidates.values()) {
+      if (await listsPr(issue, pr, { strict })) holders.push(issue);
+    }
+    const byTitle = titleIdentifier(pr, ctx.prefixes());
+    const titleIssue = byTitle ? (named.find((i) => i.identifier === byTitle) ?? null) : null;
+    const branch = await branchOwner(companyId, pr?.head?.ref);
+    const branchIssue = branch.issueId ? (candidates.get(branch.issueId) ?? (await get(branch.issueId))) : null;
+    return { companyId, named, holders, byTitle, titleIssue, branch, branchIssue };
+  }
+
+  // The PR's own issue, for your decisions: the one that lists it as a work product (or
+  // several); else the one its title starts with; else the one whose workspace branch it is on;
+  // else the only one its branch's name, or its title, or (with no other identifier anywhere)
+  // its body names. []: it only mentions issues, and nothing says which one it belongs to.
+  function ownIssues(pr, identifiers, { named, holders, titleIssue, branchIssue }) {
+    if (holders.length) return holders;
+    if (titleIssue) return [titleIssue];
+    if (branchIssue?.id) return [branchIssue];
+    for (const text of [pr?.head?.ref, pr?.title]) {
+      const ids = findIdentifiers({ title: text }, ctx.prefixes());
+      const issue = ids.length === 1 ? named.find((i) => i.identifier === ids[0]) : null;
+      if (issue) return [issue];
+    }
+    return identifiers.length === 1 ? named : [];
+  }
+
+  // The issue's other pull requests that are still open, as labels: its PR work products but
+  // this PR. GitHub says whether one is open; without its answer, the work product does, and
+  // one that doesn't say it is over counts as open.
+  async function otherOpenPrs(issue, pr) {
+    const rows = await api.request("GET", `/api/issues/${issue.id}/work-products`).catch(missing([]));
+    const open = new Map(); // "repo#n" → label, or null for one that isn't open
+    for (const wp of Array.isArray(rows) ? rows : []) {
+      const ref = isWorkProductOf(wp, pr) ? null : workProductPr(wp);
+      const key = ref && `${ref.repo}#${ref.number}`;
+      if (!key || open.has(key)) continue;
+      const readable = github && (!config.repos.length || config.repos.includes(ref.repo));
+      const pull = readable ? await github.pull(ref.repo, ref.number).catch(() => null) : null;
+      const isOpen = pull ? pull.state === "open" && !pull.merged : !closedByRecord(wp);
+      open.set(key, isOpen ? (String(pr?.html_url ?? "").toLowerCase().includes(`/${ref.repo}/`) ? `PR #${ref.number}` : key) : null);
+    }
+    return [...open.values()].filter(Boolean);
+  }
+
+  // Your decision on a PR goes to the PR's own issue (ownIssues), or to one that is related
+  // to it. A PR can name the parent issue (its title and branch come from the parent's
+  // workspace) while the review and approval stages sit on a child issue. So look at the own
+  // issue and its subtasks, and pick the one whose approval is waiting on you. When none of
+  // those is waiting, look further: at the issues blocking them and at deeper subtasks (a PR
+  // that names a blocked issue while the work in review is its blocker). With several
+  // waiting, prefer one that records this PR as a work product; if none does, decide nothing
+  // and comment. With none waiting, the own issue gets a comment.
   //
-  // Returns null (no issue found) or { issue, waiting, via?, ambiguous? }.
+  // Never an issue the PR only mentions, though its approval waits on you: it waits for its
+  // own work. Nor a related one with an open PR of its own that doesn't list this one.
+  //
+  // `own: true` is for a PR's link: the first issue the PR names (title, then branch, then
+  // body), and that issue's subtasks. A blocker may be the right place for your merge
+  // decision, but a link there shows the PR as that issue's.
+  //
+  // Returns null (no issue found) or { issue, waiting, via?, ambiguous?, untied?, passedOver? }:
+  // `untied`: nothing says whose the PR is, and `issue` is the first it names; `passedOver`:
+  // the related issues left for an open PR of their own.
   async function resolveTarget(pr, identifiers, { own = false } = {}) {
     const { userId } = await ctx.identity();
     const seen = new Map(); // identifier → issue
@@ -312,14 +427,6 @@ export function createDecisions(ctx) {
       seen.set(key, issue);
       return true;
     };
-    // Only "no such issue" (or not one this key may see) means not found. Anything
-    // else (Paperclip down, a revoked key) fails the delivery, so GitHub's Redeliver
-    // can try again, rather than losing the decision as "no issue found".
-    const missing = (fallback) => (err) => {
-      if (err?.status === 404 || err?.status === 403) return fallback;
-      throw err;
-    };
-    const get = (ref) => api.request("GET", `/api/issues/${encodeURIComponent(ref)}`).catch(missing(null));
     const subtasks = async (issue) => {
       const rows = await api
         .request("GET", `/api/companies/${issue.companyId}/issues?parentId=${issue.id}&limit=100`)
@@ -332,40 +439,63 @@ export function createDecisions(ctx) {
       return out;
     };
 
-    const named = [];
-    for (const identifier of identifiers) {
-      const issue = await get(identifier);
-      if (!issue?.id) continue;
-      add(issue);
-      named.push(issue);
-      for (const child of await subtasks(issue)) add(child);
-      if (own) break;
+    let roots = [];
+    if (own) {
+      for (const identifier of identifiers) {
+        const issue = await get(identifier);
+        if (issue?.id) roots = [issue];
+        if (roots.length) break;
+      }
+      if (!roots.length) return null;
+    } else {
+      const found = await claims(pr, identifiers, { strict: true });
+      if (!found) return null;
+      roots = ownIssues(pr, identifiers, found);
+      if (!roots.length) return { issue: found.named[0], waiting: false, untied: true };
+      // A subtask that lists the PR came from a list, whose rows aren't full.
+      roots = await Promise.all(roots.map(async (i) => (found.named.includes(i) ? i : ((await get(i.id)) ?? i))));
     }
-    if (seen.size === 0) return null;
-    const first = seen.values().next().value;
-    const isWaiting = (issue) => approvalWaitingOn(issue, userId);
-    let waiting = [...seen.values()].filter(isWaiting);
+    for (const issue of roots) {
+      add(issue);
+      for (const child of await subtasks(issue)) add(child);
+    }
+    const [first] = roots;
+    const passedOver = new Map(); // identifier → "ACM-5 (PR #12 is open)"
+    // Those whose approval waits on you, but one that only relates to the PR and waits for a
+    // PR of its own.
+    const waitingOnYou = async () => {
+      const out = [];
+      for (const issue of seen.values()) {
+        if (!approvalWaitingOn(issue, userId) || passedOver.has(label(issue))) continue;
+        const theOne = roots.length === 1 && issue === first;
+        const open = own || theOne || (await listsPr(issue, pr, { strict: true })) ? [] : await otherOpenPrs(issue, pr);
+        if (open.length) passedOver.set(label(issue), `${label(issue)} (${open.join(", ")} ${open.length === 1 ? "is" : "are"} open)`);
+        else out.push(issue);
+      }
+      return out;
+    };
+    let waiting = await waitingOnYou();
 
     const via = new Map(); // identifier → how a further issue was reached
     if (waiting.length === 0 && !own) {
-      const namedIds = new Set(named.map((i) => i.id));
+      const rootIds = new Set(roots.map((i) => i.id));
       const queue = [...seen.values()];
       const walked = new Set();
       while (queue.length && seen.size < MAX_RELATED_ISSUES) {
         const issue = queue.shift();
         if (!issue?.id || walked.has(issue.id)) continue;
         walked.add(issue.id);
-        const label = issue.identifier ?? issue.id;
+        const name = label(issue);
         // Blockers are only on the full issue, and list rows may not be full.
         const full = Array.isArray(issue.blockedBy) ? issue : await get(issue.id);
         const related = [];
         for (const blocker of full?.blockedBy ?? []) {
           const found = blocker?.id ? await get(blocker.id) : null;
-          if (found?.id) related.push([found, `blocks ${label}`]);
+          if (found?.id) related.push([found, `blocks ${name}`]);
         }
-        // The named issues' own subtasks were read above.
-        if (!namedIds.has(issue.id)) {
-          for (const child of await subtasks(issue)) related.push([child, `subtask of ${label}`]);
+        // The own issues' subtasks were read above.
+        if (!rootIds.has(issue.id)) {
+          for (const child of await subtasks(issue)) related.push([child, `subtask of ${name}`]);
         }
         for (const [other, how] of related) {
           if (seen.size >= MAX_RELATED_ISSUES) break;
@@ -374,18 +504,17 @@ export function createDecisions(ctx) {
           queue.push(other);
         }
       }
-      waiting = [...seen.values()].filter(isWaiting);
+      waiting = await waitingOnYou();
     }
     const found = (issue, extra = {}) => {
       const how = via.get(issue.identifier ?? issue.id);
       return { issue, waiting: true, ...(how ? { via: how } : {}), ...extra };
     };
 
-    if (waiting.length === 0) return { issue: first, waiting: false };
+    if (waiting.length === 0) return { issue: first, waiting: false, ...(passedOver.size ? { passedOver: [...passedOver.values()] } : {}) };
     if (waiting.length === 1) return found(waiting[0]);
     for (const issue of waiting) {
-      const products = await api.request("GET", `/api/issues/${issue.id}/work-products`).catch(missing([]));
-      if ((Array.isArray(products) ? products : []).some((wp) => isWorkProductOf(wp, pr))) return found(issue);
+      if (await listsPr(issue, pr, { strict: true })) return found(issue);
     }
     // Several wait on you and none records this PR: don't guess which to decide.
     // A link then goes on the PR's own issue.
@@ -410,40 +539,9 @@ export function createDecisions(ctx) {
   // { issue: null, reason, companyId } when there is no single owner.
   async function resolveOwner(pr, identifiers) {
     const { userId } = await ctx.identity();
-    const missing = (fallback) => (err) => {
-      if (err?.status === 404 || err?.status === 403) return fallback;
-      throw err;
-    };
-    const get = (ref) => api.request("GET", `/api/issues/${encodeURIComponent(ref)}`).catch(missing(null));
-    const label = (issue) => issue.identifier ?? issue.id;
-
-    const candidates = new Map(); // id → issue
-    const named = [];
-    for (const identifier of identifiers) {
-      const issue = await get(identifier);
-      if (!issue?.id || candidates.has(issue.id)) continue;
-      candidates.set(issue.id, issue);
-      named.push(issue);
-    }
-    if (!named.length) return null;
-    const companyId = named[0].companyId ?? null;
-    for (const issue of named) {
-      const rows = await api
-        .request("GET", `/api/companies/${issue.companyId}/issues?parentId=${issue.id}&limit=100`)
-        .catch(missing([]));
-      for (const row of Array.isArray(rows) ? rows : []) {
-        if (candidates.size >= MAX_RELATED_ISSUES) break;
-        if (row?.id && !candidates.has(row.id)) candidates.set(row.id, row);
-      }
-    }
-
-    const holders = [];
-    for (const issue of candidates.values()) {
-      if (await listsPr(issue, pr)) holders.push(issue);
-    }
-    const byTitle = titleIdentifier(pr, ctx.prefixes());
-    const titleIssue = byTitle ? (named.find((i) => i.identifier === byTitle) ?? null) : null;
-    const branch = await branchOwner(companyId, pr?.head?.ref);
+    const found = await claims(pr, identifiers);
+    if (!found) return null;
+    const { companyId, holders, byTitle, titleIssue, branch, branchIssue } = found;
 
     const owner = async (issue, source) => {
       const full = (await get(issue.id)) ?? issue;
@@ -453,7 +551,6 @@ export function createDecisions(ctx) {
     if (holders.length === 1) return owner(holders[0], "work product");
     if (holders.length > 1) return none(`${holders.map(label).join(" and ")} all list it as a work product`);
     if (branch.several) return none(`its head branch \`${pr.head.ref}\` is the workspace branch of ${branch.several.join(" and ")}`);
-    const branchIssue = branch.issueId ? (candidates.get(branch.issueId) ?? (await get(branch.issueId))) : null;
     if (titleIssue && branchIssue && titleIssue.id !== branchIssue.id) {
       return none(`its title starts with ${label(titleIssue)}, but its head branch \`${pr.head.ref}\` is ${label(branchIssue)}'s workspace branch, and no issue lists it as a work product`);
     }
@@ -465,8 +562,8 @@ export function createDecisions(ctx) {
   }
 
   // Whether the issue lists the PR as a pull_request work product.
-  async function listsPr(issue, pr) {
-    const products = await api.request("GET", `/api/issues/${issue.id}/work-products`).catch(() => []);
+  async function listsPr(issue, pr, { strict = false } = {}) {
+    const products = await api.request("GET", `/api/issues/${issue.id}/work-products`).catch(strict ? missing([]) : () => []);
     return (Array.isArray(products) ? products : []).some((wp) => isWorkProductOf(wp, pr));
   }
 
@@ -648,6 +745,29 @@ export function createDecisions(ctx) {
       return { identifier, action: "none", code: "not-owner", reason: `${identifier} doesn't own ${prLabel(pr)}`, status: issue.status, stageType };
     }
 
+    if (target.untied) {
+      const list = identifiers.join(", ");
+      const result = await addComment(
+        identifier,
+        `${comment.replace(/^Approved: /, "")}\n\n_Not recorded as a decision: nothing says which issue this PR belongs to: its title and branch name none, and none of those it mentions (${list}) lists it as a work product. ` +
+          "Decide on the right one in Paperclip, or with `pch approve` or `pch changes`._",
+      );
+      return { ...result, code: "untied", reason: `the PR only mentions issues (${list}), and nothing says which one it belongs to`, status: issue.status, stageType };
+    }
+    // Never an approval while another PR of the issue is open: that work isn't in yet. Your
+    // text is kept as a comment, or `quiet`, where it wakes nobody. null when none is open.
+    const heldByOpenPr = async (on, { quiet = false } = {}) => {
+      if (kind !== "approve" || automatic) return null;
+      const openPrs = await otherOpenPrs(on, pr);
+      if (!openPrs.length) return null;
+      const why = `${identifier} lists ${openPrs.length === 1 ? "another pull request that is" : "other pull requests that are"} still open (${openPrs.join(", ")})`;
+      const text = comment.replace(/^Approved: /, "");
+      const result = quiet
+        ? await addNote(identifier, `${text.split("\n")[0]} Not recorded as a decision: ${why}.`)
+        : await addComment(identifier, `${text}\n\n_Not recorded as a decision: ${why}. Merging the last one approves it, or \`pch approve ${identifier}\`._`);
+      return { ...result, code: "open-pr", openPrs, reason: why, status: on.status, stageType };
+    };
+
     if (kind === "approve" && issue.status === "done") {
       return { identifier, action: "none", code: "already-done", reason: "issue already done" };
     }
@@ -656,6 +776,8 @@ export function createDecisions(ctx) {
       // would have, so its dependants can start, unless the merge doesn't finish it.
       const keep = await mergeKeepsOpen(issue);
       if (keep) return returnAfterMerge(pr, identifier, keep, { wiped: true });
+      const held = await heldByOpenPr(issue);
+      if (held) return held;
       if (config.dryRun) return { identifier, action: "done (dry run)", reason: "its review stages were wiped" };
       const note = await unfinishedNote({ ...issue, executionPolicy: null });
       await api.request("PATCH", `/api/issues/${encodeURIComponent(identifier)}`, {
@@ -678,6 +800,8 @@ export function createDecisions(ctx) {
           const result = await addNote(identifier, `${comment.replace(/^Approved: /, "").split("\n")[0]} The issue is blocked for the board and ${why}: left as it is, not recorded as a decision.`);
           return { ...result, code: "not-waiting", reason: `blocked, and ${why}`, status: full.status, stageType: null };
         }
+        const held = await heldByOpenPr(full, { quiet: true });
+        if (held) return held;
         if (config.dryRun) return { identifier, action: "approve (dry run)", status: DECISION_STATUS.approve, reason: "back to its approval stage first: it was blocked" };
         const fresh = await backToApproval(api, identifier);
         const { userId } = await ctx.identity();
@@ -700,7 +824,10 @@ export function createDecisions(ctx) {
       // "Approved:" would read as a decision that wasn't recorded.
       const state = stageType ? `its ${stageType} stage doesn't wait on you` : `it is ${issue.status} with no stage waiting on you`;
       const result = await addComment(identifier, `${comment.replace(/^Approved: /, "")}\n\n_Not recorded as a decision: ${state}._`);
-      return { ...result, code: "not-waiting", reason: "decision is not waiting on you", status: issue.status, stageType };
+      return {
+        ...result, code: "not-waiting", reason: "decision is not waiting on you", status: issue.status, stageType,
+        ...(target.passedOver ? { passedOver: target.passedOver } : {}),
+      };
     }
     if (ambiguous) {
       // Not clear which issue it's for: keep the information, change nothing.
@@ -718,6 +845,8 @@ export function createDecisions(ctx) {
       // Nothing says so, but the description still lists work to do: say so, and close it anyway.
       note = await unfinishedNote(issue);
     }
+    const held = await heldByOpenPr(issue);
+    if (held) return held;
 
     const status = DECISION_STATUS[kind];
     // An automatic change request can't reach an issue with an open blocker: Paperclip
@@ -776,8 +905,8 @@ export function createDecisions(ctx) {
     return result;
   }
 
-  // Plain comments go where the review is waiting on you, if anywhere; else to
-  // the first issue the PR names.
+  // Plain comments go where your decision on the PR would (resolveTarget): the PR's own issue,
+  // or its subtask or blocker waiting on you; else to the first issue the PR names.
   async function commentOnTarget(pr, identifiers, comment, options) {
     const target = await resolveTarget(pr, identifiers, options).catch(() => null);
     return addComment(target?.issue?.identifier ?? identifiers[0], comment);

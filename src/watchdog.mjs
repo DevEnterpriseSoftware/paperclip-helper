@@ -144,10 +144,12 @@
 //    status change and a comment naming the run, as the board would. In a repository
 //    with a second gate (CI_SECOND_GATES, second-gate.mjs), a run that passed is
 //    finished only once a second workflow has reported through a commit status: until
-//    then the wait goes on, for days if need be (the backstop is moved out before it
-//    comes due), a newer run on the same commit is followed instead, a red gate is
-//    reported like a red run, with the status's description and link, and such a run
-//    is never re-run.
+//    then the wait goes on, a newer run on the same commit is followed instead, a red
+//    gate is reported like a red run, with the status's description and link, and such
+//    a run is never re-run. However long the run or its gate takes, the wait goes on:
+//    the backstop is moved out before it comes due while GitHub says it is queued or
+//    running. A run cancelled with no newer push or run to replace it (GitHub cancels a
+//    job after 24 hours in the queue) is reported, as cancelled without a verdict.
 //
 // 12. Answers that reach nobody (board-held.mjs). An agent asked you with a card
 //    and you answered it while the issue waited on your review, so Paperclip
@@ -397,10 +399,10 @@ const record = {
   ciRun: (issue, run, gate) => `ci:${issue.id}:${run.id}:${run.run_attempt ?? 1}${gate ? `:${gate.state}:${gate.attempt}` : ""}`,
   ciRerun: (repo, run) => `ci-rerun:${repo}#${run.id}`, // re-runs of a run's flaky failed jobs: { count, at }
   ciRerunFail: (repo, run) => `ci-rerun-fail:${repo}#${run.id}`, // GitHub refused a re-run, reported once
-  ciBackstop: (issue) => `ci-backstop:${issue.id}`, // the watchdog's backstop monitor on the issue: { count, at, run, agentId, replaced, monitor } (monitor: as scheduled, for a release to put back)
+  ciBackstop: (issue) => `ci-backstop:${issue.id}`, // the watchdog's backstop monitor on the issue: { count, at, run, agentId, replaced, monitor, wiped, refused, notSet, left } (monitor: as scheduled, for a release to put back; wiped and refused: how often one for this run was replaced or cleared, or refused; notSet: Paperclip didn't take this one; left: left to Paperclip)
   ciClear: (issue) => `ci-clear:${issue.id}`, // a monitor left standing with a CI run's report, cleared once the agent's run for it has started: { count, at, companyId, identifier, agentId, run, notes, backstop, pulled }
-  ciRaise: (issue, runKey) => `ci-raise:${issue.id}:${runKey}`, // moves of an issue left in todo to in progress with the backstop, per CI run: { count, at }
-  ciGate: (issue) => `ci-gate:${issue.id}`, // the CI run the issue waits on was seen with its second gate open, noted at most hourly: { count, at, run }
+  ciRaise: (issue, runKey) => `ci-raise:${issue.id}:${runKey}`, // moves of an issue left in todo to in progress with the backstop, per CI run (one whose backstop then came due isn't counted): { count, at }
+  ciGoing: (issue) => `ci-gate:${issue.id}`, // the CI run the issue waits on was seen still going (either half), noted at most hourly: { count, at, run }
   ciRestore: (issueId, runId) => `ci-restore:${issueId}:${runId}`, // the one restore of normal execution after a CI report's wake ended in recovery: { count, at, companyId, left }
   restoreGuard: (issue) => `restore-guard:${issue.id}`, // the monitor a restore of normal execution left, cleared once the agent's run has started: { count, at, companyId, identifier, agentId, notes }
   escalationRestore: (issueId, actionId) => `escalation-restore:${issueId}:${actionId}`, // the one restore of normal execution after Paperclip escalated a disposition repair that ran out: { count, at, companyId, left }
@@ -1778,7 +1780,7 @@ export function createWatchdog(outerCtx, state, deps = {}) {
 
   // Needs GitHub (the PRs) and your login (whose merge it was).
   const mergedApprovals = config.watchdogApproveMerged && github && config.ownerLogin
-    ? createMergedApprovalCheck({ ctx, state, records, stats, dryRunSeen, github, decisions: createDecisions(ctx) })
+    ? createMergedApprovalCheck({ ctx, state, records, stats, dryRunSeen, github, decisions: createDecisions(ctx, { github }) })
     : null;
 
   // ---------------------------------------------------------------- 19. PRs ready to queue

@@ -295,6 +295,7 @@ Suggested text for an issue on paperclipai/paperclip:
 - **PR work products are separate.** `GET /api/issues/:id/work-products` returns a bare array (`server/src/services/work-products.ts`). A PR's has `type: "pull_request"`, `url`, a free-text `externalId`, and `metadata.repo` (`owner/repo`) with `metadata.number`. (2026.916.1)
   - **Paperclip never creates them by itself.** Agents do, because its bundled skill tells them to (`skills/paperclip/SKILL.md`), with no convention for `externalId`.
   - **So the relay matches a work product to a PR** by its URL, or by repository and number, and never by a bare number, which could belong to any repository.
+  - **Whether that PR is still open** isn't reliably in it. `status` (`active`, `ready_for_review`, `approved`, `changes_requested`, `merged`, `closed`, `failed`, `archived` or `draft`, or any text) is whatever its agent last set. `metadata.state` (`open`, `draft`, `merged`, `closed`) is read from GitHub only for callers that ask for a refresh (`refreshPullRequestWorkProductMetadata`), and stays as it was when GitHub doesn't answer (`packages/shared/src/types/work-product.ts`). So the relay asks GitHub, and goes by these only when it can't. (main, 2026-12-23)
 
 ## Who changed an issue's status
 

@@ -9,7 +9,7 @@ In Paperclip, the current participant of a review or approval stage records a de
 | **You merge** the PR of an issue whose review stages an agent's update wiped | Closed as `done` with the merge comment, as the approval would have (`RELAY_DONE_WITHOUT_STAGES`, [below](#merging-an-issue-whose-review-stages-were-wiped)). |
 | **You "Request changes"** in a review | **Changes requested**: `in_progress` and back to the engineer, with your review text as the brief. |
 | **You comment `/changes …`** on the PR, or start a review with it | Same as Request changes. |
-| Your `/changes`, `/approve` or Request changes **isn't recorded** (the issue isn't waiting on you, several are, or the PR names no issue) | Your text goes to the issue as a comment, as before, and the relay **replies on the PR** with where it went and why (`RELAY_PR_NOTES`, [below](#when-a-decision-isnt-recorded)). |
+| Your `/changes`, `/approve` or Request changes **isn't recorded** (the PR's issue isn't waiting on you, several are, nothing says which issue the PR belongs to, it names none, or you approve one while another PR of its issue is open) | Your text goes to the issue as a comment, as before, and the relay **replies on the PR** with where it went and why (`RELAY_PR_NOTES`, [below](#when-a-decision-isnt-recorded)). |
 | **You comment `/approve …`** on the PR, or start a review with it | Approved without merging. |
 | **You approve** the PR in a GitHub review | Nothing. Merging is the approval. |
 | **You comment** or review anything else | Your text is copied to the issue as a comment, which wakes the assignee. |
@@ -26,7 +26,18 @@ GitHub waits 10 seconds for an answer. A delivery that takes longer (a PR naming
 
 **Several stages of yours.** Approving a stage that isn't the last one moves the issue to the next stage. That happens when a review reaches its round cap and Paperclip hands it to you, and the approval stage after it is yours too. A merge approves each consecutive stage that is waiting on you, up to three, with a short comment on each (the response lists them as `stages`), and stops at the first stage that is someone else's.
 
-<a id="finding-the-issue"></a>**Finding the issue.** The relay collects every issue identifier (`ACM-12`) in the PR's title, branch name and body, and adds each issue's subtasks. It then acts on the one whose approval is waiting on you. A PR often names the *parent* issue, because its branch comes from the parent's workspace, while the review stages sit on a *subtask*. If none of those is waiting on you, it looks further: at the issues blocking them, and at subtasks of subtasks. That covers a PR that names a blocked issue while the work in review is the issue blocking it. The log line then says how it got there (`"via":"blocks ACM-12"`). If several are waiting, it prefers the one that lists this PR as a work product; if none does, it comments instead of guessing. If none is waiting on you, it only comments on the first issue named, and the comment ends "_Not recorded as a decision: …_" with why, so a merge note doesn't read as an approval.
+<a id="finding-the-issue"></a>**Finding the issue.** The relay collects every issue identifier (`ACM-12`) in the PR's title, branch name and body. From 1.25.1 it first settles which of those issues the PR **belongs to**, by the first of these that says:
+
+1. the issue that lists the PR as a `pull_request` work product (among the issues the PR names and their subtasks), also when the PR names it only in its body;
+2. the issue whose identifier starts the PR's title (`ACM-12: …`, `[ACM-12] …`);
+3. the issue whose execution workspace branch is the PR's head branch;
+4. the only identifier in the branch's name, or else in the title;
+5. the only identifier the PR has anywhere, in its body.
+
+Your decision (a merge, Request changes, `/changes`, `/approve`) goes to that issue when its approval is waiting on you. A PR often names the *parent* issue, because its branch comes from the parent's workspace, while the review stages sit on a *subtask*: so the relay looks at the issue's subtasks with it. If none of those is waiting on you, it looks further: at the issues blocking them, and at subtasks of subtasks. That covers a PR that names a blocked issue while the work in review is the issue blocking it. The log line then says how it got there (`"via":"blocks ACM-12"`). If several are waiting, it prefers the one that lists this PR as a work product; if none does, it comments instead of guessing. If none is waiting on you, it only comments on the PR's own issue, and the comment ends "_Not recorded as a decision: …_" with why, so a merge note doesn't read as an approval. When the issue reaches your approval stage after your merge, [watchdog 23](watchdog.md#23-issues-back-at-your-approval-stage-after-your-merge) approves it there.
+
+- **An issue the PR only mentions is never decided,** though its approval waits on you (*"the export is left to ACM-15"*): it waits for its own work. When the PR mentions several issues and nothing above says which it belongs to, nothing is decided: your text goes to the first one as a comment, with why. Up to 1.25.0 any issue the PR named would do when it was the only one waiting on you.
+- **An open PR of its own.** A subtask or blocker that lists another PR as a work product, still open, and not this one, is passed over (`passedOver` in the response): it waits for that PR. And no issue is approved while another PR it lists is open, the PR's own issue included: merging the first of two PRs only comments, and merging the last one approves. The keep-open marker still hands the issue back at each merge ([below](#keeping-an-issue-open-after-a-merge)), and Request changes on either PR is recorded. With a GitHub token, GitHub says whether a PR is open; without one, or when GitHub doesn't show it, its work product does (its `metadata.state` or `status`: `merged`, `closed`, `archived` or `failed` is over, anything else counts as open).
 
 **Safety:**
 
@@ -34,19 +45,19 @@ GitHub waits 10 seconds for an answer. A delivery that takes longer (a PR naming
 - Only repositories in `GITHUB_REPOS` are accepted.
 - Only `GITHUB_OWNER_LOGIN` can approve or request changes. Anyone else's reviews and comments are ignored, and their merges only produce a comment.
 - A decision is recorded only when Paperclip says it's waiting on *you*; otherwise the relay comments.
-- The relay never merges, pushes, closes or deletes anything on GitHub. Without a GitHub token it never calls GitHub at all. With one, it comments on PRs to say a decision wasn't recorded; with `RELAY_FIX_CONFLICTS` or `RELAY_MERGE_QUEUE` it also reads pull requests (and the merge queue's runs) and comments on the ones it sends back. Only with `RELAY_REQUEUE_ON_INFRA_DROP` (off by default) does it put a PR a person queued back in the merge queue.
+- The relay never merges, pushes, closes or deletes anything on GitHub. Without a GitHub token it never calls GitHub at all. With one, it reads whether another PR of an issue is still open before it decides, and comments on PRs to say a decision wasn't recorded; with `RELAY_FIX_CONFLICTS` or `RELAY_MERGE_QUEUE` it also reads pull requests (and the merge queue's runs) and comments on the ones it sends back. Only with `RELAY_REQUEUE_ON_INFRA_DROP` (off by default) does it put a PR a person queued back in the merge queue.
 
-<a id="when-a-decision-isnt-recorded"></a>**When a decision isn't recorded.** A `/changes` on a PR whose issue isn't waiting on you can't be a decision, so the relay copies your text to the first issue the PR names instead. That issue may not be the one you were looking at: a PR opened from a parent's workspace names the parent. With a GitHub token (`GITHUB_TOKEN` or `GITHUB_TOKEN_FILE`, "Pull requests: Read and write"), the relay replies on the PR:
+<a id="when-a-decision-isnt-recorded"></a>**When a decision isn't recorded.** A `/changes` on a PR whose issue isn't waiting on you can't be a decision, so the relay copies your text to the PR's own issue ([how it finds it](#finding-the-issue)) instead. That issue may not be the one you were looking at: a PR opened from a parent's workspace names the parent. With a GitHub token (`GITHUB_TOKEN` or `GITHUB_TOKEN_FILE`, "Pull requests: Read and write"), the relay replies on the PR:
 
 > **Your `/changes` was not recorded as a decision.**
 >
-> This PR names ACM-251, ACM-419. None of those issues, their subtasks or their blockers has a decision waiting on you, so the relay used the first one, ACM-251 (blocked, review stage).
+> This PR names ACM-251, ACM-419, and belongs to ACM-251 (blocked, review stage). Neither that issue nor its subtasks or blockers have a decision waiting on you that this PR settles.
 >
 > Your text was added to ACM-251 as a comment. Nothing else changed.
 >
 > To decide on the issue you meant, run `pch changes <issue> "…"` (`pch check <issue>` shows who its decision is waiting on).
 
-A decision that is recorded gets no reply. For comments, GitHub doesn't send the PR's branch, so only its title and body are searched for issue identifiers; the reply says so when it finds none. `RELAY_PR_NOTES=false` turns the replies off.
+A decision that is recorded gets no reply. For comments, GitHub doesn't send the PR's branch, so only its title and body are searched for issue identifiers; the reply says so when it finds none. For a `/changes` or `/approve` on a PR whose title doesn't start with an identifier, the relay reads the branch from GitHub when it has a token. `RELAY_PR_NOTES=false` turns the replies off.
 
 **GitHub won't let you "Request changes" on your own PR.** If your agents open PRs with your own token, comment `/changes …` instead.
 
@@ -97,7 +108,7 @@ When agents open many small PRs, they overlap. Each one you merge can leave othe
 
 For each PR that GitHub says conflicts, it does what you would do with `/changes`:
 
-1. It finds the issue that **owns** the PR. That is not [the search used for your own decisions](#finding-the-issue): that one may settle on any related issue waiting on you, which is right for your decision but wrong for a notice the helper sends by itself. In order of trust:
+1. It finds the issue that **owns** the PR. That is stricter than [the search used for your own decisions](#finding-the-issue): that one may settle on a subtask or blocker waiting on you, which is right for your decision but wrong for a notice the helper sends by itself. In order of trust:
    1. the issue that lists the PR as a `pull_request` work product (among the issues the PR names and their subtasks);
    2. the issue whose identifier starts the PR's title (`ACM-12: …`, `[ACM-12] …`);
    3. the issue whose execution workspace branch is the PR's head branch.
@@ -135,9 +146,10 @@ With `RELAY_MERGE_QUEUE` on (the default) and a GitHub token with **Actions: Rea
 |---|---|---|
 | `CI_FAILURE` | A job failed (a test, a check that only fails on the combined change), or timed out. | Sends the PR back [like a conflict](#prs-with-merge-conflicts), to the issue that owns it (or tells the board when none does), with the run, the failed jobs and the first failure annotation (that needs **Checks: Read**; without it the brief has none), and a note on the PR (`RELAY_CONFLICT_PR_COMMENT`). An owner with an open blocker [can't be sent back](#prs-with-merge-conflicts): the board is told once, with the blockers, to send it back once nothing blocks it. |
 | `CI_FAILURE` | Every job passed, and only the run's [second gate](watchdog.md#a-second-gate-on-a-run) (`CI_SECOND_GATES`) is red. | Sends the PR back the same way, with the status's description and link, and the second run's failed jobs. While the gate is open or can't be read (that needs **Commit statuses: Read**), it doesn't explain the drop: the board is told, as below. |
+| `CI_FAILURE` | The run's second gate turned red while the run itself was still going. GitHub removes the PR at once, and cancels the rest of that run after it. | The same, from 1.25.1: the gate is read whatever the state of the run. The brief says that the run hadn't finished, and names the second run's failed jobs, not a job that failed because the run was cancelled. A job of the first run that failed *before* the gate did is what dropped the PR, and is named instead. |
 | `CI_FAILURE` | Every failed job failed setting up its runner, before checkout (GitHub's "Set up runner" or "Set up job" step: a self-hosted runner's job-started hook, say). None of the PR's code ran. | Tells the board the runner is at fault: fix it, then queue the PR again. Never sent back, and never queued again by the relay: it would fail the same way. |
 | `CI_FAILURE` | Only a cancelled job (a runner restarted mid-run). | Tells the board the PR isn't at fault: queue it again. |
-| `CI_FAILURE` | No failed or cancelled job to show. | Tells the board it couldn't tell why, rather than guess. |
+| `CI_FAILURE` | No failed or cancelled job to show. | While a run of the merge group (or its second gate) is still open, looks again after 15 seconds, then 30, then a minute: GitHub's API can be behind its queue. What GitHub cancelled after the drop, and what failed for that, doesn't count. If there is still nothing, or every run has finished, tells the board it couldn't tell why, rather than guess. A PR merged, closed or queued again meanwhile is left alone. |
 | `CI_TIMEOUT` | (not looked at) | The queue's status-check timeout ran out while the checks waited for a runner. Tells the board to queue it again; never sent back. |
 | `MERGE_CONFLICT` | The PR conflicts with its base. | The [conflict sweep](#prs-with-merge-conflicts) sends it back, as before (with `RELAY_FIX_CONFLICTS`). |
 | `MERGE_CONFLICT` | It conflicts only with a PR ahead of it. | Tells the board to queue it again once that PR has merged. |

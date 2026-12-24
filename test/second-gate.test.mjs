@@ -440,6 +440,73 @@ test("what the agent did between the green run and the gate's verdict isn't havi
   assert.equal(posted(env, issue).length, 1);
 });
 
+// The second workflow had nothing to run for the commit: its status is there within a minute, and the
+// first run's own lanes queue for hours after it. `said` and `ran`: the agent's last comment and run.
+function gateFirst(env, { state = "success", gateAt = 16 * HOUR, finished = 1, ...rest } = {}) {
+  firstRun(env, { finished, created: gateAt + 1 });
+  secondRun(env, { conclusion: state, finished: gateAt, ...rest });
+  publish(env, state, { at: gateAt, description: state === "failure" ? "a lane failed" : null });
+}
+
+test("a gate that reported hours before the first run finished: the agent, which ran in between, is told once, straight away when the backstop stands", async (t) => {
+  const env = await watchdogEnv(t);
+  // The gate reported 12 hours before Dana's last run and comment; the run itself is still queued then.
+  const run = firstRun(env, { conclusion: null, created: 12 * HOUR });
+  Object.assign(run, { status: "queued" });
+  secondRun(env, { finished: 12 * HOUR });
+  publish(env, "success", { at: 12 * HOUR });
+  const { issue } = waiting(env, { said: 5, body: `${urlOf(FIRST)} hasn't started its last lane yet. Submitting once it is green.` });
+  issue.updatedAt = env.at(4);
+  await env.watchdog.tick();
+  assert.ok(monitorOf(issue), "the backstop stands");
+  env.later(4 * HOUR);
+  Object.assign(run, { status: "completed", conclusion: "success", updated_at: env.at(0) });
+  env.later(1);
+  await env.watchdog.tick();
+  assert.equal(posted(env, issue).length, 1, "without waiting out the stall window");
+  assert.match(posted(env, issue)[0], new RegExp(`finished ${env.at(1).replace(/\.\d+Z$/, "Z")} with \\*\\*success\\*\\*, and so did its second gate`), "when both halves had finished");
+  await ticks(env, 4);
+  assert.equal(posted(env, issue).length, 1, "once");
+});
+
+test("a gate that reported first: without a monitor the stall window counts from the first run's end, a red one too", async (t) => {
+  for (const state of ["success", "failure"]) {
+    const env = await watchdogEnv(t);
+    gateFirst(env, { state });
+    const { issue } = waiting(env, { status: "blocked", said: 4 * HOUR });
+    await env.watchdog.tick();
+    assert.equal(posted(env, issue).length, 0, `${state}: finished a minute ago`);
+    env.later(4);
+    await ticks(env);
+    assert.equal(posted(env, issue).length, 1, state);
+    assert.match(posted(env, issue)[0], new RegExp(`\\*\\*${state}\\*\\*`));
+  }
+});
+
+test("a second run that ended without a verdict hours before the first run finished: red 10 minutes after the first run's end", async (t) => {
+  const env = await watchdogEnv(t);
+  firstRun(env, { finished: 1, created: 12 * HOUR });
+  secondRun(env, { conclusion: "cancelled", finished: 11 * HOUR });
+  publish(env, "pending", { at: 12 * HOUR });
+  const { issue } = waiting(env, { said: 4 * HOUR });
+  await env.watchdog.tick();
+  env.later(8);
+  await env.watchdog.tick();
+  assert.equal(posted(env, issue).length, 0);
+  env.later(4);
+  await ticks(env);
+  assert.equal(posted(env, issue).length, 1);
+  assert.match(posted(env, issue)[0], /the second CI run ended without a verdict/);
+});
+
+test("a gate that reported first, and an agent that ran after both halves had finished: silence", async (t) => {
+  const env = await watchdogEnv(t);
+  gateFirst(env, { finished: 60 });
+  const { issue } = waiting(env, { said: 10, body: `CI run ${FIRST} is green; carrying on.` });
+  await ticks(env, 4);
+  assert.equal(posted(env, issue).length, 0);
+});
+
 test("a second run re-run after its red verdict is reported again; the same verdict from another second run isn't", async (t) => {
   const env = await watchdogEnv(t);
   firstRun(env);
@@ -667,7 +734,12 @@ async function queueEnv(t, extra = {}) {
     await env.close();
     await gh.close();
   });
-  const relay = createRelay(env.ctx, env.state, { sleep: async () => {} });
+  const waits = []; // how long it waited before each further look; `onWait` runs meanwhile
+  const hooks = { onWait: null };
+  const relay = createRelay(env.ctx, env.state, { sleep: async (ms) => {
+    waits.push(ms);
+    await hooks.onWait?.(waits.length);
+  } });
   const issue = {
     id: uuid(), identifier: "ACM-1", companyId: ids.company, status: "in_review", assigneeUserId: ids.user, assigneeAgentId: null,
     executionState: { status: "pending", currentStageType: "approval", currentParticipant: { type: "user", userId: ids.user }, returnAssignee: { type: "agent", agentId: "a-implementer" } },
@@ -678,7 +750,7 @@ async function queueEnv(t, extra = {}) {
   gh.statuses[REPO] = {};
   const full = { ...env, gh, relay, issue, at: minutesAgo };
   const run = firstRun(full, { event: "merge_group", head_branch: `gh-readonly-queue/main/pr-8-${SHA}`, pull_requests: [], jobs: [{ id: 1, name: "build", conclusion: "success" }] });
-  return { ...full, run };
+  return { ...full, run, waits, hooks };
 }
 async function drop(env, reason = "CI_FAILURE") {
   const answer = await env.relay.handle("pull_request", {
@@ -731,6 +803,123 @@ test("a drop whose gate is open, or can't be read, stays unexplained; without th
   publish(off, "failure");
   assert.equal((await drop(off)).drop, "unexplained");
   assert.ok(!off.gh.requests.some((r) => /statuses/.test(r.path)));
+});
+
+// The first run still going when its second gate turned red, which made GitHub drop the PR at once.
+const lane = (name, conclusion, at = null) => ({ id: name.length * 100 + name.charCodeAt(0), name, status: conclusion ? "completed" : "in_progress", conclusion, completed_at: at });
+function stillGoing(env, jobs = [lane("build", "success", minutesAgo(5)), lane("slow e2e", null)]) {
+  asOrgApp(env);
+  Object.assign(env.run, { status: "in_progress", conclusion: null, jobs });
+}
+// GitHub then cancels what is left of the group, and the run's summary job fails for it.
+const cancelRest = (env, at = new Date().toISOString()) =>
+  Object.assign(env.run, { status: "completed", conclusion: "failure", updated_at: at, jobs: [lane("build", "success", minutesAgo(5)), lane("slow e2e", "cancelled", at), lane("all-checks", "failure", at)] });
+function redGate(env, at = 2) {
+  secondRun(env, { conclusion: "failure", finished: at, jobs: [{ id: 71, name: "slow (2)", conclusion: "failure" }] });
+  publish(env, "failure", { at, description: "1 of 2 slow lanes failed" });
+}
+
+test("a drop whose second gate is red while the first run is still going, or was cancelled since, goes back with the second run's link and failed job", async (t) => {
+  for (const when of ["still going", "cancelled since"]) {
+    const env = await queueEnv(t);
+    stillGoing(env);
+    redGate(env);
+    if (when === "cancelled since") cancelRest(env);
+    const answer = await drop(env);
+    assert.deepEqual([answer.drop, answer.action], ["failed", "changes"], when);
+    assert.deepEqual(env.waits, [], "explained at once");
+    const { comment } = env.db.patches[0].body;
+    assert.ok(comment.includes(urlOf(FIRST + 50)), when);
+    assert.match(comment, /Failed: `slow \(2\)`\./, when);
+    assert.match(comment, /The second gate of checks run 40500000100, `slow-gate`, failed while that run was still going: "1 of 2 slow lanes failed"\./, when);
+    assert.doesNotMatch(comment, /Every job of|all-checks/, when);
+  }
+});
+
+test("a job of the first run that failed before the gate did is what dropped the PR", async (t) => {
+  const env = await queueEnv(t);
+  stillGoing(env, [lane("unit", "failure", minutesAgo(4)), lane("slow e2e", null)]);
+  redGate(env);
+  await drop(env);
+  assert.match(env.db.patches[0].body.comment, /Failed: `unit`\./);
+});
+
+test("nothing explains the drop while a run of the group is open: looked at again shortly, and sent back once the gate is red or a job failed", async (t) => {
+  for (const what of ["gate", "job"]) {
+    const env = await queueEnv(t);
+    stillGoing(env);
+    if (what === "gate") {
+      secondRun(env, { status: "in_progress" });
+      publish(env, "pending", { at: 50 });
+    }
+    env.hooks.onWait = (n) => {
+      if (n !== 2) return;
+      if (what === "gate") redGate(env, 0);
+      else env.run.jobs = [lane("build", "success", minutesAgo(5)), lane("slow e2e", "failure", minutesAgo(0))];
+    };
+    const answer = await drop(env);
+    assert.equal(answer.drop, "failed", what);
+    assert.equal(env.waits.length, 2);
+    assert.ok(env.waits.every((ms) => ms <= 60_000));
+    assert.match(env.db.patches[0].body.comment, what === "gate" ? /Failed: `slow \(2\)`/ : /Failed: `slow e2e`/);
+    assert.equal(env.db.comments.filter((c) => /but no failed or cancelled/.test(c.body)).length, 0, "nobody told it was unexplained");
+  }
+});
+
+test("what GitHub cancels after the drop, and what fails for it, explains nothing: unexplained, never a cancelled run to queue again", async (t) => {
+  const env = await queueEnv(t, { RELAY_REQUEUE_ON_INFRA_DROP: "true" });
+  stillGoing(env);
+  await env.relay.handle("pull_request", { action: "enqueued", number: 8, pull_request: pull(8), repository: { full_name: "Org/App" }, sender: { login: "Owner" } });
+  env.hooks.onWait = () => cancelRest(env);
+  const answer = await drop(env);
+  assert.equal(answer.drop, "unexplained");
+  assert.equal(env.waits.length, 1, "nothing of the group is open any more");
+  assert.equal(env.gh.graphql.length, 0);
+  assert.equal(env.db.patches.length, 0);
+  assert.match(env.db.comments.at(-1).body, /no failed or cancelled merge-group job was found/);
+});
+
+test("nothing failed: unexplained at once when the group's runs are finished, and after a few looks when one stays open", async (t) => {
+  const done = await queueEnv(t);
+  asOrgApp(done);
+  secondRun(done);
+  publish(done, "success");
+  assert.equal((await drop(done)).drop, "unexplained");
+  assert.deepEqual(done.waits, []);
+
+  const open = await queueEnv(t);
+  stillGoing(open);
+  assert.equal((await drop(open)).drop, "unexplained");
+  assert.ok(open.waits.length > 1 && open.waits.reduce((a, b) => a + b) <= 3 * 60_000);
+  assert.equal(open.db.comments.filter((c) => c.issueId === open.issue.id).length, 1);
+});
+
+test("a PR merged, closed or queued again while the drop is looked at again is left alone", async (t) => {
+  for (const what of ["closed", "queued again"]) {
+    const env = await queueEnv(t);
+    stillGoing(env);
+    env.hooks.onWait = async () => {
+      if (what === "closed") env.gh.pulls[REPO][0].state = "closed";
+      else await env.relay.handle("pull_request", { action: "enqueued", number: 8, pull_request: pull(8), repository: { full_name: "Org/App" }, sender: { login: "Owner" } });
+    };
+    const answer = await drop(env);
+    assert.match(answer.ignored, what === "closed" ? /is closed/ : /queued again/);
+    assert.equal(env.db.comments.length + env.db.patches.length, 0);
+  }
+});
+
+test("stopping the Helper doesn't wait for a further look: the board is told what is known", async (t) => {
+  const env = await queueEnv(t);
+  stillGoing(env);
+  const relay = createRelay(env.ctx, env.state, {});
+  const answer = relay.handle("pull_request", {
+    action: "dequeued", number: 8, reason: "CI_FAILURE", pull_request: pull(8), repository: { full_name: "Org/App" }, sender: { login: "github-merge-queue[bot]" },
+  });
+  while (!env.logs.some((l) => /looking again/.test(l.msg))) await new Promise((r) => setTimeout(r, 5));
+  const started = Date.now();
+  await relay.stop();
+  assert.equal((await answer).drop, "unexplained");
+  assert.ok(Date.now() - started < 5_000);
 });
 
 // ---------------------------------------------------------------- what the commands say
