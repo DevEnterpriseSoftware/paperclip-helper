@@ -15,7 +15,8 @@ import {
   escalationText, heldBackstop, neverStarted, pausedHold, RECONCILIATION_CAUSE, ranText, releaseHandedOn, releaseHeldReview, releaseHold, releaseProblems, releaseRebuiltReview, RELEASE_OUTCOMES, suppressedRepair, suppressionOf, unprovable,
 } from "./release.mjs";
 import { unstartedHoldRemedy } from "./unstarted-holds.mjs";
-import { dispositionEscalation, EXHAUSTED } from "./ci-runs.mjs";
+import { dispositionEscalation, EXHAUSTED, runRefs } from "./ci-runs.mjs";
+import { createSecondGate, gateReason, verdictOf } from "./second-gate.mjs";
 import {
   clearLink,
   clearProblems,
@@ -51,7 +52,8 @@ What's going on
   ready                      PRs approved by every reviewer, clean and green, in queue order
   usage [--days N] [--agent NAME]
                              where the tokens go: runs, tokens and cost per agent, and what woke it
-  check [ISSUE]              who the key belongs to; with an issue, what a merge would do to it
+  check [ISSUE | CI-RUN]     who the key belongs to; with an issue, what a merge would do to it;
+                             with a GitHub Actions run (its id or URL), how the helper reads it
 
 Decide and unblock
   approve ISSUE [comment]    approve an issue whose approval is waiting on you
@@ -173,8 +175,46 @@ function expiryNote(key) {
 
 // ---------------------------------------------------------------- check
 
+// The Actions run an argument names, by URL or by id (9 digits or more), or null.
+const ciRunArg = (arg) => runRefs(/^\d+$/.test(arg ?? "") ? `run ${arg}` : arg)[0] ?? null;
+
+// How the helper reads a CI run: finished or not, green or red, with its second gate
+// (CI_SECOND_GATES) and the newer run on its commit that replaced it. Read-only.
+async function checkCiRun(ctx, ref) {
+  const { config, log } = ctx;
+  if (!config.githubToken && !config.githubTokenFile) throw new Error("pch check reads a CI run from GitHub: set GITHUB_TOKEN or GITHUB_TOKEN_FILE (Actions: Read).");
+  const github = createGitHub({ config, log });
+  for (const repo of ref.repo ? [ref.repo] : config.repos) {
+    const run = await github.workflowRun(repo, ref.id).catch((err) => {
+      if (err.status === 404 && !ref.repo) return null;
+      throw err;
+    });
+    if (!run) continue;
+    const second = createSecondGate({ gates: config.secondGates, github, log, now: () => ctx.now() });
+    const found = second.due(repo, run) ? await second.resolve(repo, run) : { state: run.status === "completed" ? "finished" : "running", run };
+    const { gate } = found;
+    const name = gate ? `its second gate, \`${gate.context}\`` : null;
+    const verdict = verdictOf(found);
+    const says =
+      gate?.state === "pending" ? `not finished: it passed, and ${name}, is still open`
+        : gate?.state === "unread" ? `neither green nor red: it passed, but GitHub won't show ${name}`
+          : found.state === "running" ? `not finished: ${found.run.status}`
+            : verdict === "success" ? `finished, green${gate ? `, and so is ${name}: ${gate.url}` : ""}`
+              : gate ? `finished, red: it passed, but ${name}, says ${[gate.reported, gateReason(gate), gate.url].filter(Boolean).join(" ")}`
+                : `finished, ${["failure", "timed_out", "startup_failure"].includes(verdict) ? "red" : "with no verdict"}: ${verdict}`;
+    out(
+      `${repo} run ${run.id} (${[run.name, run.event, `attempt ${run.run_attempt ?? 1}`].filter(Boolean).join(", ")})` +
+        `${found.replaced != null ? `, replaced by run ${found.run.id} on the same commit` : ""}: ${says}`,
+    );
+    return;
+  }
+  throw new Error(`CI run ${ref.id} isn't in GITHUB_REPOS (${config.repos.join(", ") || "not set"}), or the GitHub token can't see it.`);
+}
+
 export async function check(ctx, identifier) {
   const { api } = ctx;
+  const ciRun = ciRunArg(identifier);
+  if (ciRun) return checkCiRun(ctx, ciRun);
   const me = await ctx.identity();
   out(`Key belongs to: ${me.user?.name ?? "?"} <${me.user?.email ?? "?"}> (${me.userId}), via ${me.source}`);
   const key = await currentKey(ctx);
@@ -204,6 +244,20 @@ export async function check(ctx, identifier) {
           out(`GitHub: ${tokenSource(ctx.config)} lists ${repo}'s PRs (${count}), but reading PR #${number} on its own failed: ${err.summary ?? err.message}`);
           process.exitCode = 1;
         }
+      } catch (err) {
+        out(`GitHub: ${err.message}`);
+        process.exitCode = 1;
+      }
+    }
+  }
+  if (ctx.config.secondGates.length && (ctx.config.githubToken || ctx.config.githubTokenFile)) {
+    const github = createGitHub({ config: ctx.config, log: ctx.log });
+    for (const { repo, workflow, context } of ctx.config.secondGates) {
+      try {
+        // Any commit shows whether the token may read statuses: the default branch's head.
+        const { default_branch: branch } = await github.repository(repo);
+        await github.commitStatuses(repo, `heads/${branch}`, { perPage: 1 });
+        out(`GitHub: ${tokenSource(ctx.config)} reads ${repo}'s commit statuses (second gate \`${context}\` of ${workflow})`);
       } catch (err) {
         out(`GitHub: ${err.message}`);
         process.exitCode = 1;

@@ -19,6 +19,7 @@ import { PARTICIPANT_RECOVERY_CAUSE } from "./resume.mjs";
 import { pausedHoldWhy } from "./paused-holds.mjs";
 import { CONVERSATION_ADAPTERS, SUPPRESSED_REPAIR_SETTLE_MS } from "./release.mjs";
 import { dispositionEscalation, EXHAUSTED } from "./ci-runs.mjs";
+import { gateOf, STATUS_PERMISSION } from "./second-gate.mjs";
 import { HAND_ON_CHECK_MS, unstartedHoldRemedy, unstartedHoldWhy } from "./unstarted-holds.mjs";
 
 const HAND_ON_CHECK_MIN = Math.round(HAND_ON_CHECK_MS / 60_000);
@@ -701,17 +702,22 @@ export function advise(facts) {
     };
   }
   if (latest && latest.status === "succeeded" && ciRun) {
+    // A run id alone may be in any repository: its gate is known only when there is one.
+    const at = String(ciRun).lastIndexOf("#");
+    const gate = gateOf(config.secondGates, at > 0 ? String(ciRun).slice(0, at) : config.repos?.length === 1 ? config.repos[0] : null);
     const reports = config.watchdog !== false && config.watchdogCiRuns !== false && Boolean(config.githubToken || config.githubTokenFile);
     return {
       what:
         `${who}'s last run finished ${quietFor} ago, waiting on CI run ${ciRun}.` +
         `${ciBackstop ? ` The Helper's backstop monitor holds the wait (next check ${ciBackstop.nextCheckAt}), so Paperclip doesn't count it as stalled.` : ""}${note}`,
       steps: [
-        "Wait for the run to finish.",
+        gate
+          ? `Wait for the run to finish and, if it is one of ${gate.workflow}, for its second gate, \`${gate.context}\`: until that has reported, green jobs aren't the verdict (\`pch check ${String(ciRun).slice(at + 1)}\` says how the Helper reads it).`
+          : "Wait for the run to finish.",
         `If it has finished and ${who} hasn't heard: ${comment(`${who}, CI run ${ciRun} has finished. Please check its result and continue.`)}`,
       ],
       watchdog: reports ? "auto" : "manual",
-      autoNote: `Once the run has finished and ${who} hasn't run since, the watchdog comments with its result and the failed jobs, which wakes ${who} (needs a GitHub token with Actions: Read).`,
+      autoNote: `Once the run has finished and ${who} hasn't run since, the watchdog comments with its result and the failed jobs, which wakes ${who} (needs a GitHub token with Actions: Read${gate ? `, and ${STATUS_PERMISSION} for the second gate` : ""}).`,
     };
   }
   if (latest && latest.status === "succeeded") {

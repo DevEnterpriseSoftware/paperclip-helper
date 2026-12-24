@@ -573,6 +573,7 @@ $network
           Note 'Create a fine-grained token at https://github.com/settings/personal-access-tokens/new'
           Note "  Repository access: Only select repositories -> $($s.GITHUB_REPOS)"
           Note '  Repository permissions: Pull requests -> Read and write; Actions -> Read (for the watchdog''s CI-run check)'
+          Note '  With CI_SECOND_GATES in .env (a second workflow that reports through a commit status): Commit statuses -> Read'
           Note "  (A classic token with the `"repo`" scope works too. Steps: $RepoUrl/blob/main/docs/relay.md#the-github-token)"
         }
         $s.GITHUB_TOKEN = Ask-Secret 'GitHub token' $s.GITHUB_TOKEN
@@ -658,6 +659,8 @@ $network
     }
     Say 'An agent that waits on a CI run often stops, or its monitor gives up, before the run finishes.'
     Say 'This uses the GitHub token from the merge-conflict question above (it needs "Actions: Read"); without a token it stays off.'
+    Say 'If part of your CI reports through a commit status from a second workflow, set CI_SECOND_GATES in .env afterwards'
+    Say "(it needs `"Commit statuses: Read`" too; see $RepoUrl/blob/main/docs/watchdog.md#a-second-gate-on-a-run)."
     if (Confirm 'Tell the agent once the CI run it named has finished?' (Truthy $s.WATCHDOG_CI_RUNS)) {
       $s.WATCHDOG_CI_RUNS = 'true'
       Say 'Jobs you know to be flaky can be re-run before the agent is told (needs "Actions: Read and write").'

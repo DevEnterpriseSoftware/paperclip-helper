@@ -10,6 +10,10 @@
 //   * CI_FAILURE with a failed merge-group job: the PR is at fault, so it is sent
 //     back like a conflict, with the run, the failed jobs and the first failure
 //     annotation;
+//   * CI_FAILURE where every job passed and only the run's second gate is red
+//     (CI_SECOND_GATES, second-gate.mjs: a second workflow's commit status): the PR is at
+//     fault too, sent back with the status's description and link, and the second run's
+//     failed jobs;
 //   * CI_FAILURE whose failed jobs all failed setting up their runner, before
 //     checkout ("Set up runner": a self-hosted runner's job-started hook, say): none
 //     of the PR's code ran, so the board is told and the PR isn't sent back or
@@ -26,13 +30,14 @@
 //     alone. Without a reason (an older GitHub Enterprise Server), the runs decide.
 //
 // Once per merge-group commit. Needs a GitHub token with "Actions: Read" (and
-// "Checks: Read" for the annotation).
+// "Checks: Read" for the annotation, "Commit statuses: Read" for a second gate).
 
 import { CLOSED_STATUSES, prLabel, RELAYED_SIGNATURE, signed } from "./util.mjs";
 import { findIdentifiers } from "./identifiers.mjs";
 import { noteToBoard } from "./board-note.mjs";
 import { blockedNote } from "./decisions.mjs";
-import { setupFailureRunner } from "./ci-runs.mjs";
+import { failedJobs, setupFailureRunner } from "./ci-runs.mjs";
+import { createSecondGate, gateReason, STATUS_PERMISSION } from "./second-gate.mjs";
 
 export const QUEUE_BOT = "github-merge-queue[bot]";
 const FAILED = new Set(["failure", "timed_out", "startup_failure"]);
@@ -54,28 +59,41 @@ export function latestGroupRuns(runs, base, number) {
 }
 
 // What dropped the PR, from its latest merge group's runs and their jobs:
-// { kind: "failed", run, jobs } | { kind: "runner", run, jobs, runner } | { kind: "cancelled", run, jobs } | { kind: "timeout", runs }.
+// { kind: "failed", run, jobs, gate? } | { kind: "runner", run, jobs, runner } | { kind: "cancelled", run, jobs } | { kind: "timeout", runs }.
+// A run whose second gate was read has it as `gate`, with the second run's failed jobs. A red
+// one that was published explains the drop before a cancelled run does; one that is red only
+// because nothing was published, after.
 export function classifyDrop(groupRuns) {
+  const redGate = (missing) => {
+    const run = groupRuns.find((r) => r.gate?.state === "failure" && Boolean(r.gate.missing) === missing);
+    return run ? { kind: "failed", run, jobs: run.gate.jobs ?? [], gate: run.gate } : null;
+  };
   for (const run of groupRuns) {
     const failed = (run.jobs ?? []).filter((j) => FAILED.has(j.conclusion));
     const runner = failed.length ? setupFailureRunner(run.jobs) : null;
     if (runner) return { kind: "runner", run, jobs: failed, runner };
     if (failed.length || (FAILED.has(run.conclusion) && !(run.jobs ?? []).length)) return { kind: "failed", run, jobs: failed };
   }
+  const published = redGate(false);
+  if (published) return published;
   for (const run of groupRuns) {
     const cancelled = (run.jobs ?? []).filter((j) => CANCELLED.has(j.conclusion));
     if (cancelled.length || CANCELLED.has(run.conclusion)) return { kind: "cancelled", run, jobs: cancelled };
   }
-  return { kind: "timeout", runs: groupRuns };
+  return redGate(true) ?? { kind: "timeout", runs: groupRuns };
 }
 
-function failureBrief(pr, { run, jobs }, annotation) {
+// Where to look at what dropped the PR: the second run for a red gate, else the run.
+const linkOf = (drop, pr) => drop.gate?.url ?? drop.run?.html_url ?? pr.html_url;
+
+function failureBrief(pr, { run, jobs, gate }, annotation) {
   const base = pr.base?.ref ?? "the base branch";
   const lines = [
     `Changes requested on ${prLabel(pr)}: a merge-queue check failed`,
     "",
-    `The merge queue tested ${prLabel(pr)} combined with \`${base}\` and the PRs ahead of it, and removed it because a check failed: ${run.html_url ?? `run ${run.id}`}`,
+    `The merge queue tested ${prLabel(pr)} combined with \`${base}\` and the PRs ahead of it, and removed it because a check failed: ${gate?.url ?? run.html_url ?? `run ${run.id}`}`,
   ];
+  if (gate) lines.push("", `Every job of ${run.name ?? "the first"} run ${run.id} passed, but its second gate, \`${gate.context}\`, failed${gateReason(gate) ? `: ${gateReason(gate)}` : ""}.`);
   if (jobs.length) lines.push("", `Failed: ${jobs.map((j) => `\`${j.name}\``).join(", ")}.`);
   if (annotation) lines.push("", "First failure:", "", ...String(annotation).split("\n").slice(0, 20).map((l) => `> ${l}`));
   lines.push(
@@ -120,6 +138,7 @@ export function dropReason(reason) {
 export function createMergeQueueHandler({ ctx, state, github, decisions, sweepConflicts }) {
   const { config, log, api } = ctx;
   const records = state.queue;
+  const secondGate = createSecondGate({ gates: config.secondGates, github, log, now: () => ctx.now(), source: "relay" });
   const stats = { dropped: 0, sentBack: 0, noted: 0, requeued: 0, lastError: null };
 
   // Who queued the PR last, from pull_request.enqueued (kept in the state file).
@@ -141,7 +160,15 @@ export function createMergeQueueHandler({ ctx, state, github, decisions, sweepCo
       if (rows.length < RUN_PAGE) break;
     }
     const runs = latestGroupRuns(all, base, number);
-    for (const run of runs) run.jobs = await github.workflowJobs(repo, run.id).catch(() => []);
+    for (const run of runs) {
+      run.jobs = await github.workflowJobs(repo, run.id).catch(() => []);
+      if (!secondGate.due(repo, run)) continue;
+      // A run a newer one replaced says nothing: the newer one is in the group too.
+      const { gate, replaced } = await secondGate.resolve(repo, run);
+      if (replaced != null || !gate) continue;
+      run.gate = gate;
+      if (gate.state === "failure" && gate.runId) gate.jobs = failedJobs(await github.workflowJobs(repo, gate.runId).catch(() => []));
+    }
     return runs;
   }
 
@@ -193,7 +220,7 @@ export function createMergeQueueHandler({ ctx, state, github, decisions, sweepCo
     if (config.dryRun) return result;
     records.set(key, { at: ctx.now(), kind: drop.kind, issue: null });
     state.touch();
-    const text = `${prLabel(pr)} was dropped from the merge queue for a failed check, but it wasn't sent back: no single Paperclip issue owns it (${reason}). Send it back to the right issue yourself (\`pch changes <issue> "…"\`).\n\n${drop.run?.html_url ?? pr.html_url}`;
+    const text = `${prLabel(pr)} was dropped from the merge queue for a failed check, but it wasn't sent back: no single Paperclip issue owns it (${reason}). Send it back to the right issue yourself (\`pch changes <issue> "…"\`).\n\n${linkOf(drop, pr)}`;
     if (companyId) await noteToBoard({ api, config, log }, companyId, text, { source: "relay", signature: RELAYED_SIGNATURE, pr: pr.number });
     else log.warn("relay: a note for the board", { text, pr: pr.number });
     return result;
@@ -206,7 +233,7 @@ export function createMergeQueueHandler({ ctx, state, github, decisions, sweepCo
     if (config.dryRun) return held;
     records.set(key, { at: ctx.now(), kind: drop.kind, issue: result.identifier });
     state.touch();
-    const text = `${prLabel(pr)} was dropped from the merge queue for a failed check, but ${result.identifier} can't be sent back to its agent: ${blockedNote(result)} Send it back once nothing blocks it (\`pch changes ${result.identifier} "…"\`).\n\n${drop.run?.html_url ?? pr.html_url}`;
+    const text = `${prLabel(pr)} was dropped from the merge queue for a failed check, but ${result.identifier} can't be sent back to its agent: ${blockedNote(result)} Send it back once nothing blocks it (\`pch changes ${result.identifier} "…"\`).\n\n${linkOf(drop, pr)}`;
     await noteToBoard({ api, config, log }, issue.companyId, text, { source: "relay", signature: RELAYED_SIGNATURE, pr: pr.number });
     return held;
   }
@@ -259,7 +286,7 @@ export function createMergeQueueHandler({ ctx, state, github, decisions, sweepCo
       if (config.conflictPrComment) {
         const how = result.action === "changes" ? `${result.identifier} was returned to its agent with changes requested` : `a comment on ${result.identifier} asked its agent to fix it`;
         await github
-          .helperComment(repo, number, `**Sent back: a merge-queue check failed.** ${how}. ${drop.run.html_url ?? ""}`.trim())
+          .helperComment(repo, number, `**Sent back: a merge-queue check failed.** ${how}. ${drop.gate?.url ?? drop.run.html_url ?? ""}`.trim())
           .catch((err) => log.warn("relay: could not comment on the PR", { repo, pr: number, error: err.message }));
       }
       return { ...out, identifier: result.identifier, action: result.action };
@@ -273,7 +300,7 @@ export function createMergeQueueHandler({ ctx, state, github, decisions, sweepCo
       drop.kind === "queue-conflict"
         ? `${prLabel(pr)} was dropped from the merge queue for a conflict with a PR ahead of it, not with \`${pr.base?.ref}\`. Queue it again once that PR has merged${sweepConflicts ? "; if it then conflicts, it is sent back to its agent" : ""}.\n\n${pr.html_url}`
         : drop.kind === "unexplained"
-          ? `${prLabel(pr)} was dropped from the merge queue for a failed check (${payload.reason}), but no failed or cancelled merge-group job was found for it. Look at the PR's checks, then queue it again or send it back.\n\n${pr.html_url}`
+          ? `${prLabel(pr)} was dropped from the merge queue for a failed check (${payload.reason}), but no failed or cancelled merge-group job was found for it.${runs.some((r) => r.gate?.state === "unread") ? ` Its second gate couldn't be read: the GitHub token needs "${STATUS_PERMISSION}".` : ""} Look at the PR's checks, then queue it again or send it back.\n\n${pr.html_url}`
           : infraNote(pr, drop, again?.requeued);
     const result = await tellBoard(repo, pr, issue, note);
     record(result);

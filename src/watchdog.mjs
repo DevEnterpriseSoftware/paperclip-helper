@@ -141,7 +141,13 @@
 //    report as before. A report's wake that ended in Paperclip's recovery anyway (the
 //    issue parked for the board after "unchanged_source_state_exhausted" or
 //    "disposition_recovery_retry_stale") is restored once: back to the agent with a
-//    status change and a comment naming the run, as the board would.
+//    status change and a comment naming the run, as the board would. In a repository
+//    with a second gate (CI_SECOND_GATES, second-gate.mjs), a run that passed is
+//    finished only once a second workflow has reported through a commit status: until
+//    then the wait goes on, for days if need be (the backstop is moved out before it
+//    comes due), a newer run on the same commit is followed instead, a red gate is
+//    reported like a red run, with the status's description and link, and such a run
+//    is never re-run.
 //
 // 12. Answers that reach nobody (board-held.mjs). An agent asked you with a card
 //    and you answered it while the issue waited on your review, so Paperclip
@@ -387,12 +393,14 @@ const record = {
   question: (card) => `question:${card.id}`, // the issue that routed a stranded card to its addressee
   pausedAddressee: (card) => `paused-addressee:${card.id}`, // a card for the board because a teammate was paused, answered
   scheduledWorkspace: (issue) => `workspace-scheduled:${issue.id}:${issue.workspaceBindingRevision ?? "?"}`, // nudges to start a run on a scheduled workspace
-  ciRun: (issue, run) => `ci:${issue.id}:${run.id}:${run.run_attempt ?? 1}`, // the comment that a run the agent waits on finished
+  // the comment that a run the agent waits on finished; with a second gate, per verdict and attempt of the second run
+  ciRun: (issue, run, gate) => `ci:${issue.id}:${run.id}:${run.run_attempt ?? 1}${gate ? `:${gate.state}:${gate.attempt}` : ""}`,
   ciRerun: (repo, run) => `ci-rerun:${repo}#${run.id}`, // re-runs of a run's flaky failed jobs: { count, at }
   ciRerunFail: (repo, run) => `ci-rerun-fail:${repo}#${run.id}`, // GitHub refused a re-run, reported once
   ciBackstop: (issue) => `ci-backstop:${issue.id}`, // the watchdog's backstop monitor on the issue: { count, at, run, agentId, replaced, monitor } (monitor: as scheduled, for a release to put back)
   ciClear: (issue) => `ci-clear:${issue.id}`, // a monitor left standing with a CI run's report, cleared once the agent's run for it has started: { count, at, companyId, identifier, agentId, run, notes, backstop, pulled }
   ciRaise: (issue, runKey) => `ci-raise:${issue.id}:${runKey}`, // moves of an issue left in todo to in progress with the backstop, per CI run: { count, at }
+  ciGate: (issue) => `ci-gate:${issue.id}`, // the CI run the issue waits on was seen with its second gate open, noted at most hourly: { count, at, run }
   ciRestore: (issueId, runId) => `ci-restore:${issueId}:${runId}`, // the one restore of normal execution after a CI report's wake ended in recovery: { count, at, companyId, left }
   restoreGuard: (issue) => `restore-guard:${issue.id}`, // the monitor a restore of normal execution left, cleared once the agent's run has started: { count, at, companyId, identifier, agentId, notes }
   escalationRestore: (issueId, actionId) => `escalation-restore:${issueId}:${actionId}`, // the one restore of normal execution after Paperclip escalated a disposition repair that ran out: { count, at, companyId, left }
@@ -1877,6 +1885,7 @@ export function createWatchdog(outerCtx, state, deps = {}) {
         approveMerged: config.watchdogApproveMerged ? (mergedApprovals ? true : "off: needs a GitHub token and GITHUB_OWNER_LOGIN") : false,
         ciRuns: config.watchdogCiRuns ? (github ? true : "off: no GitHub token (GITHUB_TOKEN or GITHUB_TOKEN_FILE)") : false,
         ciRerunJobs: config.watchdogCiRerunJobs || null,
+        secondGates: config.secondGates.map((g) => `${g.repo} ${g.workflow}: ${g.context}`),
         ciBackstopMin: config.watchdogCiRuns && github ? config.watchdogCiBackstopMin || "off" : null,
         deliverAnswers: config.watchdogDeliverAnswers,
         returnEscalatedReviews: config.watchdogReturnEscalatedReviews,

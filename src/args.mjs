@@ -27,7 +27,7 @@ export const SPECS = {
   blocked: { usage: "blocked" },
   ready: { usage: "ready" },
   usage: { usage: "usage [--days N] [--agent NAME]", options: { days: { type: "number", default: 7 }, agent: "string" } },
-  check: { usage: "check [ISSUE]", args: ["issue?"] },
+  check: { usage: "check [ISSUE | CI-RUN]", args: ["issue?"] },
   approve: { usage: "approve ISSUE [comment]", args: ["issue", "text...?"] },
   changes: { usage: "changes ISSUE comment", args: ["issue", "text..."] },
   comment: { usage: "comment ISSUE text", args: ["issue", "text..."] },

@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.25.0
+
+A CI run whose slow half runs in a second workflow is finished only when that half is too. The Helper took one completed GitHub Actions run as the whole verdict, so where slow lanes run in a second workflow (started by `workflow_run`) that reports through a commit status, it told the agent "CI passed" while they were still queued, and never told anyone when they failed. A new setting names that second gate.
+
+**Before you turn it on, give the GitHub token "Commit statuses: Read"** (besides "Actions: Read"). Without the setting, nothing changes and no new permission is needed.
+
+- **`CI_SECOND_GATES`** (the new second-gate.mjs): `owner/repo|first workflow's file|status context|start of the second run's title`, one entry per repository, separated by `;`, with `{run_id}` and `{attempt}` in the title. An entry the Helper can't use (a part missing, a repository not in `GITHUB_REPOS`, no placeholders) stops the service with a line that says why. [docs/watchdog.md](docs/watchdog.md#a-second-gate-on-a-run)
+- **A run that passed waits for its gate** (`lookupRun` in ci-runs.mjs). For `pull_request`, `merge_group`, `push` and `schedule` runs of that workflow: gate pending or not found, the run isn't finished; `success`, finished and green; `failure` or `error`, finished and red. A first run that didn't pass is reported as before, and other events and workflows have no gate. The status is matched to its run by the second run's title, not taken as the newest on the commit, and a newer run of the same event and commit is followed instead of the one the agent named.
+- **A red gate wakes the agent like a red run,** with the status's description and link and the second run's failed jobs. What the agent did after the first run went green but before the gate reported no longer counts as having seen the result.
+- **No time limit while the second run is open.** The backstop monitor is moved out before it comes due, the issue is looked at even when nothing has touched it for three days, and a hold kept for CI outlasts the backstop's own timeout. Two cases are red after 10 minutes, with the reason: the second run ended with its status still pending, and no status was published at all.
+- **The merge queue:** a PR dropped when only the second gate is red goes back to its agent with that gate's link, rather than being told to the board as unexplained.
+- **The restore of an issue whose disposition repair ran out** reads the gate of the PR's CI run too, and says when it is open, red or unreadable.
+- **`WATCHDOG_CI_RERUN_JOBS` never re-runs a run with a second gate,** whichever half failed: the second workflow may refuse a second attempt.
+- **When GitHub refuses the statuses,** the run is neither green nor red, and one warning names the missing permission.
+- **`pch check`** tests that the token reads the commit statuses, and `pch check RUN` (a run's URL or id) says how the Helper reads a CI run. `pch why` no longer says to wait for the run alone.
+- **docs:** docs/watchdog.md (a second gate on a run; holds; the settings table), docs/relay.md (the merge-queue table, the token, the settings), docs/commands.md, docs/troubleshooting.md, README and `.env.example`. The installers name the permission where they ask about the token and the CI check; `CI_SECOND_GATES` is yours to add to `.env`, and they keep it.
+- **Tests:** 796 in all. The fake GitHub serves commit statuses and one workflow's runs. New (second-gate.test.mjs): the setting and what it refuses; each row of the rule, and no setting; the newest status belonging to another run, another context or another author, and one three pages in; attempt 1 against attempt 10; a second attempt; a newer run followed, green and red; ten days of an open gate, a move of the backstop Paperclip refused, and an issue without a backstop; both 10-minute cases, several second runs, and one re-run; the refused read and GitHub not answering; no re-run; holds; the restores; the merge queue; `pch why` and `pch check`.
+
 ## 1.24.1
 
 - **Prices for Claude Opus 5.6 and Sonnet 5.6.** `claude-opus-5-6` and `claude-sonnet-5-6` had no list price, so cost sync couldn't check a reported cost against the run's tokens, and skipped a run that stopped before Claude reported one ("no price for claude-opus-5-6"). Both are now priced at Anthropic's published rates, the same as 5.5's. Per million tokens, Opus 5.6 is $4 input, $0.20 cache hits, $5 5-minute cache writes and $20 output; Sonnet 5.6 is $2, $0.10, $2.50 and $10.
