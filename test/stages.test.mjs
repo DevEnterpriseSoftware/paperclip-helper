@@ -259,6 +259,86 @@ test("a merge with no wipe on record, a merge by someone else, or another issue'
   assert.equal(issue.status, "in_progress");
 });
 
+// An issue that never had review stages, which its agent moved to review for you.
+let handed = 60;
+function handedToYou(env, body, fields = {}) {
+  handed += 1;
+  const issue = { id: uuid(), identifier: `ACM-${handed}`, companyId: ids.company, status: "in_review", assigneeAgentId: null, assigneeUserId: ids.user, executionPolicy: null, executionState: null, ...fields };
+  env.db.issues.push(issue);
+  const at = iso(Date.now() - HOUR);
+  env.db.activity.push({ id: uuid(), action: "issue.updated", entityType: "issue", entityId: issue.id, actorType: "agent", actorId: env.codex.id, agentId: env.codex.id, createdAt: at,
+    details: { changes: { status: { from: "in_progress", to: "in_review" } } } });
+  env.db.comments.push({ id: uuid(), issueId: issue.id, identifier: issue.identifier, authorType: "agent", authorAgentId: env.codex.id, authorUserId: null, body, createdAt: at });
+  return issue;
+}
+const mergeOf = (env, issue, title = `${issue.identifier}: change`) => env.relay.handle("pull_request", mergedEvent(Number(issue.identifier.slice(4)), title));
+const COMPLETES = "Ready for you. Merge completes this issue.";
+
+test("your merge of the PR of an issue that never had stages closes it when its hand-off says the merge completes it", async (t) => {
+  const env = await stagesEnv(t);
+  const issue = handedToYou(env, COMPLETES);
+  const result = await mergeOf(env, issue);
+  assert.equal(result.action, "done");
+  assert.equal(issue.status, "done");
+  const { comment } = env.db.patches[0].body;
+  assert.match(comment, /^Approved: PR #\d+ merged/);
+  assert.match(comment, /This issue has no review stages, so there was no approval to record: its hand-off says the merge completes it, so it is closed as done\./);
+  assert.match(comment, /_Relayed from GitHub by Paperclip Helper\._$/);
+  assert.equal(env.db.comments.filter((c) => c.identifier === issue.identifier).length, 2, "the hand-off and the merge");
+
+  // A monitor on the policy is no stage.
+  const monitored = handedToYou(env, COMPLETES, { executionPolicy: { stages: [], monitor: { nextCheckAt: iso(Date.now() + HOUR) } } });
+  assert.equal((await mergeOf(env, monitored)).action, "done");
+});
+
+test("an issue that never had stages is left alone, with the merge as a comment, unless everything says the merge completes it", async (t) => {
+  const env = await stagesEnv(t);
+  const KEEP = "Merge does not complete this issue: the rollout remains.";
+  const left = async (what, issue, title) => {
+    const before = issue.status;
+    const result = await mergeOf(env, issue, title);
+    assert.equal(result.action, "comment", what);
+    assert.equal(issue.status, before, what);
+    return env.db.comments.filter((c) => c.identifier === issue.identifier).at(-1).body;
+  };
+  assert.match(await left("no marker", handedToYou(env, "Ready for you.")), /_Not recorded as a decision: it is in_review with no stage waiting on you\._/);
+  await left("the marker answered no", handedToYou(env, "Merge completes this issue: no."));
+  await left("the keep-open marker", handedToYou(env, KEEP));
+  await left("both markers", handedToYou(env, `${COMPLETES}\n\n${KEEP}`));
+  await left("the keep-open marker in the description", handedToYou(env, COMPLETES, { description: KEEP }));
+  await left("in progress", handedToYou(env, COMPLETES, { status: "in_progress" }));
+  await left("in review with an agent", handedToYou(env, COMPLETES, { assigneeUserId: null, assigneeAgentId: env.codex.id }));
+  await left("another person's", handedToYou(env, COMPLETES, { assigneeUserId: "someone-else" }));
+  await left("held for reconciliation", handedToYou(env, COMPLETES, { executionBlocker: { cause: "legacy_execution_requires_reconciliation" } }));
+
+  // Named by the PR, but not as its own: no work product, title start or workspace branch.
+  const mentioned = handedToYou(env, COMPLETES);
+  await left("not its own PR", mentioned, `Fix for ${mentioned.identifier}`);
+
+  // Another PR of the issue is still open.
+  const two = handedToYou(env, COMPLETES);
+  env.db.workProducts[two.id] = [{ type: "pull_request", url: "https://github.com/org/app/pull/900" }];
+  env.gh.pulls[REPO].push(pull(900, { title: `${two.identifier}: part two` }));
+  await left("another PR open", two);
+
+  // The phrase is another agent's, not the one's that handed the issue over.
+  const quoted = handedToYou(env, "Ready for you.");
+  env.db.comments.push({ id: uuid(), issueId: quoted.id, identifier: quoted.identifier, authorType: "agent", authorAgentId: "another-agent", authorUserId: null, body: COMPLETES, createdAt: iso(Date.now()) });
+  await left("another agent's words", quoted);
+  assert.equal(env.db.patches.length, 0);
+});
+
+test("closing an issue that never had stages: off with either setting, and not in a dry run", async (t) => {
+  for (const extra of [{ RELAY_DONE_WITHOUT_STAGES: "false" }, { RELAY_MERGE_COMPLETES_MARKER: "" }, { DRY_RUN: "true" }]) {
+    const env = await stagesEnv(t, extra);
+    const issue = handedToYou(env, COMPLETES);
+    const result = await mergeOf(env, issue);
+    assert.equal(issue.status, "in_review", JSON.stringify(extra));
+    assert.equal(result.action, extra.DRY_RUN ? "done (dry run)" : "comment");
+    assert.equal(env.db.patches.length, 0);
+  }
+});
+
 test("dry run and WATCHDOG_STAGES_WIPE=false change nothing", async (t) => {
   for (const extra of [{ DRY_RUN: "true" }, { WATCHDOG_STAGES_WIPE: "false" }]) {
     const env = await stagesEnv(t, extra);

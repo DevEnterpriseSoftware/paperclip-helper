@@ -14,10 +14,11 @@
 //     re-review issue that lists the PR, say): the relay decides one issue per merge.
 //
 // So, once per stall window, for each issue in review whose approval waits on you, not
-// held and with no run on it: its pull requests (decisions.mjs issuePulls). The newest
-// merged one must have been merged by you: the relay's record of your merge (kept a
-// week), or GitHub's merged_by for a direct merge (GitHub credits a merge-queue merge to
-// the queue's bot, so only the relay can tell those). None of its PRs may be open, and
+// held and with no run on it: its pull requests (decisions.mjs ownPulls), without those
+// of other issues that its comments only mention. The newest merged one must have been
+// merged by you: the relay's record of your merge (kept a week), or GitHub's merged_by for
+// a direct merge (GitHub credits a merge-queue merge to the queue's bot, so only the relay
+// can tell those). None of its PRs may be open, and
 // the PR's branch, if it still exists, must not have moved past what merged. Then:
 //
 //   * handed back after the merge (the implementer's latest move to review is newer than
@@ -32,14 +33,20 @@
 // wait on you, as for a merge. Once per hand-off. Anything else is left to you, logged
 // once. WATCHDOG_APPROVE_MERGED turns it off; it needs a GitHub token and
 // GITHUB_OWNER_LOGIN.
+//
+// An issue can also wait on you with nothing of its own to merge: its fix went in with
+// another issue's PR. Whether that PR covers it isn't the Helper's to guess, so nothing is
+// approved, but when its hand-off names a PR you merged, and it has no open or merged PR of
+// its own, the board is told once per hand-off that only the approval may be missing.
 
 import { listIssues } from "./paperclip.mjs";
 import { approvalWaitingOn, prLabel, RELAYED_SIGNATURE, SIGNATURE, ts, WATCHDOG_SIGNATURE } from "./util.mjs";
 import { issueActivity } from "./stages.mjs";
-import { completesSaid, issuePulls, keepOpenSaid, mergedKey } from "./decisions.mjs";
+import { completesSaid, keepOpenSaid, mergedKey, namedRefs, readPulls } from "./decisions.mjs";
 import { noteToBoard } from "./board-note.mjs";
 
 const RECORD = "merged-approval:";
+const ELSEWHERE = "merged-elsewhere:";
 // The relay keeps its record of your merges this long (the state file's merge-queue
 // section); a direct merge GitHub credits to you counts for as long.
 const MERGE_RECORD_MS = 7 * 86_400_000;
@@ -108,6 +115,36 @@ export function createMergedApprovalCheck({ ctx, state, records, stats, dryRunSe
       !c.authorAgentId && (c.authorUserId || c.authorType === "user") && ts(c.createdAt) > at && !AUTOMATIC.some((sig) => String(c.body ?? "").includes(sig)));
   }
 
+  const mergedMs = (m) => ts(m.pull?.merged_at);
+  const utc = (ms) => new Date(ms).toISOString().slice(0, 16).replace("T", " ");
+  // Your merge: the relay's record of it, or GitHub's word.
+  const recordOf = (m) => state.queue.get(mergedKey(m.repo, m.number)) ?? null;
+  const mergedByYou = (m) => Boolean(recordOf(m)) || String(m.pull?.merged_by?.login ?? "").toLowerCase() === config.ownerLogin;
+
+  // Nothing of the issue's own is open or merged: when its hand-off names a PR you merged,
+  // the board is told that only the approval may be missing. Once per hand-off.
+  async function noteMergedElsewhere(issue, companyId, handedAt) {
+    const key = `${ELSEWHERE}${issue.id}:${handedAt}`;
+    // An older hand-off's record may be forgotten (a week, store.mjs): not told again.
+    if (records.has(key) || dryRunSeen.has(key) || now() - handedAt > MERGE_RECORD_MS) return;
+    const texts = await decisions.handOffTexts(issue);
+    if (texts.some((t) => keepOpenSaid(t, config.relayMergeKeepOpenMarker))) return;
+    const { merged, open } = await readPulls(github, namedRefs(texts, config.repos));
+    const yours = merged.filter(mergedByYou);
+    if (!yours.length || (await decisions.ownPulls(issue, { open })).open.length) return;
+    if (config.dryRun) dryRunSeen.add(key);
+    else {
+      records.set(key, { count: 1, at: now() });
+      state.touch();
+    }
+    const who = issue.identifier ?? issue.id;
+    const named = yours.map((m) => `${prLabel(m.pull)}, which you merged on ${utc(mergedMs(m))} UTC`).join(", and ");
+    const text =
+      `${who} waits for your approval, and no merge will record it: it has no open PR, and its hand-off names ${named}. ` +
+      `If nothing else is missing, approve it: \`pch approve ${who}\`.`;
+    await noteToBoard(ctx, companyId, `${text}\n\n${yours.map((m) => m.url).filter(Boolean).join("\n")}`.trimEnd(), { issue: who, prs: yours.map((m) => m.number) });
+  }
+
   async function checkIssue(row, companyId, userId) {
     const issue = await api.request("GET", `/api/issues/${row.id}`);
     if (!approvalWaitingOn(issue, userId) || issue.executionBlocker || issue.executionRunId || issue.checkoutRunId) return;
@@ -123,24 +160,27 @@ export function createMergedApprovalCheck({ ctx, state, records, stats, dryRunSe
       log("watchdog: an issue back at your approval stage after its PR merged is left to you", { issue: who, reason, ...extra });
     };
 
-    const { merged, open, closed } = await issuePulls({ api, config, github }, issue);
-    if (!merged.length) return; // no merged PR: not this check's
+    // Its comments can name other issues' PRs: those neither approve it nor hold it back.
+    const { merged, open, closed, others } = await decisions.ownPulls(issue);
+    const newest = (list) => [...list].sort((a, b) => mergedMs(b) - mergedMs(a))[0];
+    if (!merged.length) {
+      if (open.length) return; // its own merge is still to come
+      const other = newest(others);
+      if (other) left(`${prLabel(other)} isn't this issue's own (no work product, title or branch says so)`, { pr: other.number });
+      return noteMergedElsewhere(issue, companyId, handedAt);
+    }
     if (open.length) return left(`${open.map((p) => prLabel(p)).join(", ")} ${open.length === 1 ? "is" : "are"} still open`);
-    const mergedMs = (m) => ts(m.pull?.merged_at);
-    const latest = [...merged].sort((a, b) => mergedMs(b) - mergedMs(a))[0];
+    const latest = newest(merged);
     const p = latest.pull;
-    const record = state.queue.get(mergedKey(latest.repo, latest.number)) ?? null;
+    const record = recordOf(latest);
     const githubBy = p.merged_by?.login ?? null;
-    if (!record && String(githubBy ?? "").toLowerCase() !== config.ownerLogin) {
+    if (!mergedByYou(latest)) {
       return left(`${prLabel(p)} wasn't merged by you${githubBy ? ` (GitHub has @${githubBy})` : ""}, as far as the Helper knows`, { pr: p.number });
     }
     const mergedAt = mergedMs(latest) || record?.at || 0;
     if (!mergedAt) return left(`GitHub doesn't say when ${prLabel(p)} merged`, { pr: p.number });
     // Without the relay's record, only a recent merge: an old one is no decision on this round.
     if (!record && now() - mergedAt > MERGE_RECORD_MS) return left(`${prLabel(p)} merged more than a week ago, before the relay's record of your merges`, { pr: p.number });
-    // The issue's own PR (a work product, its title, or its workspace branch), not one its
-    // comments only mention.
-    if (!(await decisions.ownsPr(issue, p))) return left(`${prLabel(p)} isn't this issue's own (no work product, title or branch says so)`, { pr: p.number });
     // A PR of the issue given up since the merge: something changed course.
     const dropped = closed.find((c) => ts(c.pull?.closed_at) > mergedAt);
     if (dropped) return left(`${prLabel(dropped)} was closed without merging after ${prLabel(p)} merged`, { pr: p.number });
@@ -180,11 +220,10 @@ export function createMergedApprovalCheck({ ctx, state, records, stats, dryRunSe
 
     const by = record?.by ?? githubBy;
     const sha = (p.merge_commit_sha ?? record?.sha ?? "").slice(0, 12) || "no sha";
-    const when = new Date(mergedAt).toISOString().slice(0, 16).replace("T", " ");
     const why = after
       ? "It came back to your approval stage after the merge, and its hand-off doesn't say there is more to do."
       : `It was waiting on you for the same merge, which was recorded on ${record.decided}, and its hand-off says the merge completes it.`;
-    const comment = `Approved: ${prLabel(p)} merged into \`${p.base?.ref ?? record?.base ?? "?"}\` by @${by} (${sha}) on ${when} UTC. ${why}\n\n${p.html_url ?? ""}`.trimEnd();
+    const comment = `Approved: ${prLabel(p)} merged into \`${p.base?.ref ?? record?.base ?? "?"}\` by @${by} (${sha}) on ${utc(mergedAt)} UTC. ${why}\n\n${p.html_url ?? ""}`.trimEnd();
     const extra = { issue: who, pr: p.number, repo: latest.repo, mergedAt: new Date(mergedAt).toISOString(), handedAt: new Date(handedAt).toISOString(), after };
     if (config.dryRun) {
       dryRunSeen.add(key);

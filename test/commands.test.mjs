@@ -151,11 +151,69 @@ test("approve on a blocked issue refuses, changing nothing: its PR still open, a
 
   const none = await blockedMerged(t);
   none.env.db.workProducts[none.issue.id] = [];
-  await assert.rejects(cmd.decide(none.env.ctx, "approve", "ACM-57", ""), /no merged PR of its was found in GITHUB_REPOS/);
+  await assert.rejects(cmd.decide(none.env.ctx, "approve", "ACM-57", ""), /ACM-57 is blocked, and no merged PR of its own was found in GITHUB_REPOS\. Nothing changed\./);
 
   const bare = await blockedMerged(t, { env: { GITHUB_TOKEN: "" } });
   await assert.rejects(cmd.decide(bare.env.ctx, "approve", "ACM-57", ""), /needs GITHUB_TOKEN or GITHUB_TOKEN_FILE to check\. Nothing changed\./);
   for (const e of [held, blocker, none, bare]) assert.equal(e.env.db.patches.length, 0);
+});
+
+// A comment of the agent's on the blocked issue, and another issue's PR on GitHub.
+function agentSays(env, issue, body) {
+  env.db.comments.push({ id: uuid(), issueId: issue.id, identifier: issue.identifier, authorType: "agent", authorAgentId: uuid(), authorUserId: null, body, createdAt: new Date().toISOString() });
+}
+const elsewhere = (gh, number, fields = {}) => {
+  const p = pull(number, { title: `ACM-1: another change ${number}`, ...fields });
+  gh.pulls["org/app"].push(p);
+  return p.html_url;
+};
+const MERGED = { state: "closed", merged: true };
+
+test("approve on a blocked issue whose own PR has merged: other issues' PRs its comments mention, open or merged, neither stop it nor are named", async (t) => {
+  const { env, gh, issue } = await blockedMerged(t);
+  agentSays(env, issue, `Done. ${elsewhere(gh, 58)} builds on it, and ${elsewhere(gh, 59, MERGED)} fixed the blocker.`);
+  const lines = await captureOutput(() => cmd.decide(env.ctx, "approve", "ACM-57", ""));
+  assert.equal(issue.status, "done");
+  assert.match(env.db.patches[0].body.comment, /PR #57 merged, so the board approves it next\./);
+  assert.deepEqual(lines, ["ACM-57: blocked with PR #57 merged; back to its approval stage, then approved (done)."]);
+  for (const text of [...lines, ...env.db.patches.map((p) => p.body.comment)]) assert.doesNotMatch(text, /#5[89]/);
+});
+
+test("approve on a blocked issue never takes another issue's merge for its own: refused, nothing changed, the PR named", async (t) => {
+  for (const [what, own, mention] of [
+    ["its own closed without merging, a link", { state: "closed", merged: false }, (url) => `The fix went in with ${url}.`],
+    ["none listed, a bare number", null, () => "The fix went in with PR #58."],
+  ]) {
+    const { env, gh, issue } = await blockedMerged(t, own ? { pr: own } : {});
+    if (!own) env.db.workProducts[issue.id] = [];
+    agentSays(env, issue, mention(elsewhere(gh, 58, MERGED)));
+    await assert.rejects(
+      cmd.decide(env.ctx, "approve", "ACM-57", ""),
+      /ACM-57 is blocked, and no merged PR of its own was found in GITHUB_REPOS\. Its comments name PR #58, which merged: check whether that covers this issue, and if so approve it in Paperclip\. Nothing changed\./,
+      what,
+    );
+    assert.equal(issue.status, "blocked", what);
+    assert.equal(env.db.patches.length, 0, what);
+  }
+});
+
+test("approve on a blocked issue refuses while its own PR is open, though another issue's has merged", async (t) => {
+  const { env, gh, issue } = await blockedMerged(t, { pr: { state: "open" } });
+  agentSays(env, issue, `It builds on ${elsewhere(gh, 58, MERGED)}.`);
+  await assert.rejects(cmd.decide(env.ctx, "approve", "ACM-57", ""), /ACM-57 is blocked, and PR #57 is still open\. Nothing changed\./);
+  assert.equal(env.db.patches.length, 0);
+});
+
+test("approve on a blocked issue: an open PR that names no other issue may be its own, and one behind many mentions is found", async (t) => {
+  const { env, gh, issue } = await blockedMerged(t);
+  agentSays(env, issue, `The follow-up is ${elsewhere(gh, 60, { title: "Follow-up" })}.`);
+  await assert.rejects(cmd.decide(env.ctx, "approve", "ACM-57", ""), /PR #60 is still open/);
+
+  const far = await blockedMerged(t);
+  const others = [61, 62, 63, 64].map((n) => elsewhere(far.gh, n, MERGED)).join(" ");
+  agentSays(far.env, far.issue, `Checked against ${others}. Part two: ${elsewhere(far.gh, 65, { title: "ACM-57: part two" })}`);
+  await assert.rejects(cmd.decide(far.env.ctx, "approve", "ACM-57", ""), /PR #65 is still open/);
+  for (const e of [env, far.env]) assert.equal(e.db.patches.length, 0);
 });
 
 test("approve on a blocked issue whose approval stage isn't yours: back in review, not approved, and says so", async (t) => {
@@ -513,4 +571,16 @@ test("models says why a paused agent is paused: its holds, a pause Paperclip has
   assert.match(line("Yours"), /paused \(manual, since 2026-09-29 09:40 UTC\)$/);
   assert.match(line("Older"), /paused \(budget, since 2026-10-01 08:00 UTC\)$/);
   assert.match(line("Working"), /idle$/);
+});
+
+test("check says what a merge does to an issue in review with you that has no review stages", async (t) => {
+  const env = await setup();
+  t.after(() => env.close());
+  const issue = { id: uuid(), identifier: "ACM-77", companyId: ids.company, title: "No stages", status: "in_review", assigneeUserId: ids.user, executionPolicy: null, executionState: null };
+  env.db.issues.push(issue);
+  const lines = async (ctx = env.ctx) => (await captureOutput(() => cmd.check(ctx, "ACM-77"))).join("\n");
+  assert.match(await lines(), /It has no review stages\. A merge of its own PR by you closes it \(status done\) if its hand-off says "Merge completes this issue", and otherwise only adds a comment\./);
+  assert.match(await lines(env.makeCtx({ RELAY_DONE_WITHOUT_STAGES: "false" })), /A merge would only add a comment/);
+  issue.status = "in_progress";
+  assert.match(await lines(), /A merge would only add a comment/);
 });

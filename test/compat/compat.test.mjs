@@ -569,7 +569,32 @@ if (!BASE) {
       // to tell a wake that got through from one that was dropped: the dependent can stay
       // blocked with its done blocker listed (agents leave it there) and still not be stuck.
       const blocker = await issue({ title: "Wake blocker", status: "todo" });
-      const dependent = await issue({ title: "Wake dependent", status: "blocked", assigneeAgentId: s.alice.id, blockedByIssueIds: [blocker.id] });
+      const dependent = await issue({ title: "Wake dependent", status: "blocked", blockedByIssueIds: [blocker.id] });
+      // The dependent's agent takes the wake up and goes on to wait for something else, as a
+      // real one does: with its run's own token it blocks the issue again, the done blocker
+      // still listed. Newer Paperclip refuses to enter blocked with only done blockers unless
+      // something else is pending, so there it asks the board first, with a card. It has to be
+      // the agent's own move: a run that leaves the issue in progress gets disposition repairs
+      // (two up to 2026.1207.0; five, over a quarter of an hour, from 2026.1214.0), and when
+      // the board blocks the issue Paperclip wakes the agent again. Once only: up to
+      // 2026.1023.0 the agent's own move wakes it again too, and it would go round for good.
+      const script =
+        "const e = process.env; const u = e.PAPERCLIP_API_URL + '/api/issues/' + e.WAKE_ISSUE; " +
+        "const h = { authorization: 'Bearer ' + e.PAPERCLIP_API_KEY, 'content-type': 'application/json', 'x-paperclip-run-id': e.PAPERCLIP_RUN_ID }; " +
+        "const send = async (what, method, url, body) => { const r = await fetch(url, { method, headers: h, body: JSON.stringify(body) }); " +
+        "console.log('agent: ' + what, r.status, r.ok ? '' : (await r.text()).replace(/[^\\w ,.:]/g, '').slice(0, 200)); return r; }; " +
+        "const block = () => send('blocked again', 'PATCH', u, { status: 'blocked', comment: 'Waiting for the release window.' }); " +
+        "fetch(u + '/comments', { headers: h }).then((r) => r.json()).then(async (list) => { " +
+        "if (list.some((c) => String(c.body).includes('Waiting for the release window'))) return console.log('agent: woken again, nothing to do'); " +
+        "const r = await block(); if (r.status !== 422) return; " +
+        "await send('card', 'POST', u + '/interactions', { kind: 'request_confirmation', payload: { version: 1, prompt: 'Confirm the release window?' } }); await block(); })" +
+        ".catch((err) => console.log('agent: failed', err.message));";
+      const erin = await agent("Erin", script, { env: { WAKE_ISSUE: dependent.id } });
+      await until("the new agent to be ready", async () => {
+        const a = await ok("GET", `/api/agents/${erin.id}`);
+        return !("lifecycleState" in a) || a.lifecycleState === "ready";
+      });
+      await ok("PATCH", `/api/issues/${dependent.id}`, { assigneeAgentId: erin.id });
       await sleep(1500);
       const before = new Set((await runsOf(dependent.id)).map((r) => r.runId ?? r.id));
       await ok("PATCH", `/api/issues/${blocker.id}`, { status: "done" });
@@ -587,36 +612,36 @@ if (!BASE) {
       }
       hasKeys(wake, ["agentId", "details", "createdAt", "entityId"], "a blockers-resolved wake activity");
       assert.equal(wake.entityId, dependent.id, "logged on the dependent");
-      assert.equal(wake.agentId, s.alice.id, "with the woken agent");
+      assert.equal(wake.agentId, erin.id, "with the woken agent");
       assert.ok("wakeupRunId" in wake.details, "with details.wakeupRunId");
       const runId = wake.details.wakeupRunId;
       assert.ok(runId, "the wake made a run");
       assert.ok(!before.has(runId), "a new run");
       const run = await until("the wake's run, listed on the dependent", async () => (await runsOf(dependent.id)).find((r) => (r.runId ?? r.id) === runId) ?? null);
-      assert.equal(run.agentId, s.alice.id);
+      assert.equal(run.agentId, erin.id);
       await settled(dependent.id);
-
-      // The agent went on to wait for something else: blocked again, the done blocker still listed.
-      // Newer Paperclip refuses to enter blocked with only done blockers unless the move says
-      // who unblocks it (an unblockDescriptor), as an agent now must; older ones don't take one.
-      const now = await ok("GET", `/api/issues/${dependent.id}`);
-      if (now.status !== "blocked") {
-        const plain = await board("PATCH", `/api/issues/${dependent.id}`, { status: "blocked" });
-        if (plain.status === 422 && /unblockDescriptor/.test(JSON.stringify(plain.data))) {
-          await ok("PATCH", `/api/issues/${dependent.id}`, { status: "blocked", unblockDescriptor: { owner: "board", action: "Confirm the release window." } });
-        } else {
-          assert.ok(plain.status >= 200 && plain.status < 300, `PATCH /api/issues/${dependent.id} → ${plain.status}: ${JSON.stringify(plain.data).slice(0, 300)}`);
-        }
+      if ((await ok("GET", `/api/issues/${dependent.id}`)).status !== "blocked") {
+        // Up to 2026.1023.0: woken again, the agent left the issue in progress. The board blocks
+        // it, with the agent paused meanwhile, so that Paperclip drops the wake that makes.
+        await ok("POST", `/api/agents/${erin.id}/pause`, {});
+        await ok("PATCH", `/api/issues/${dependent.id}`, { status: "blocked" });
+        await sleep(1500);
+        await ok("POST", `/api/agents/${erin.id}/resume`, {});
+        await sleep(3000);
       }
-      await settled(dependent.id);
-      // The echo agent leaves no disposition, so Paperclip schedules a repair of the wake run
-      // (scheduled_retry, issue_disposition_repair), and on 2026.1117.0 the issue's
-      // executionRunId names it while it waits. The watchdog leaves an issue with a run on
-      // it alone, as it should, so the check is made once the repairs have run.
-      await until("the dependent's scheduled repairs to run", async () => {
-        const current = await ok("GET", `/api/issues/${dependent.id}`);
-        return !current.executionRunId && !(await runsOf(dependent.id)).some((r) => ACTIVE_RUN.has(r.status));
-      }, { timeoutMs: 300_000, everyMs: 2000 });
+      const now = await ok("GET", `/api/issues/${dependent.id}`);
+      const runs = await runsOf(dependent.id);
+      if (now.status !== "blocked" || now.executionRunId || runs.some((r) => ACTIVE_RUN.has(r.status))) {
+        // The agent's own move is the test's precondition, not the helper's work: say what became of it.
+        const log = await board("GET", `/api/heartbeat-runs/${runId}/log?limitBytes=65536`);
+        const text = typeof log.data?.content === "string" ? log.data.content : JSON.stringify(log.data ?? "");
+        const lines = [...text.matchAll(/agent: [^"\\\n]*/g)].map((m) => m[0].trim());
+        assert.fail(
+          `the agent didn't leave the issue blocked with nothing scheduled: it is ${now.status} (run ${now.executionRunId ?? "none"}), ` +
+            `runs ${runs.map((r) => `${r.status}${r.errorCode ? ` (${r.errorCode})` : ""}`).join(", ")}; the wake's run said: ${lines.join(" | ") || "nothing"}`,
+        );
+      }
+      assert.deepEqual(now.blockedBy.map((x) => x.id), [blocker.id], "the done blocker is still listed");
       const nudges = async () => (await commentsOf(dependent.id)).filter((c) => c.body.includes("every blocker on this issue is done"));
       s.skew = 10 * 60_000;
       const watchdog = createWatchdog(s.ctx, createStateStore(path.join(s.dataDir, "wake-taken-state.json")));

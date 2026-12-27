@@ -8,6 +8,7 @@ import { pull, startFakeGitHub } from "./fake-github.mjs";
 import { createRelay } from "../src/relay.mjs";
 import { createWatchdog } from "../src/watchdog.mjs";
 import { loadConfig } from "../src/config.mjs";
+import { namedRefs } from "../src/decisions.mjs";
 
 const REPO = "org/app";
 const MARKER = "Merge does not complete this issue";
@@ -315,4 +316,198 @@ test("your status change since the merge, without a comment, leaves it to you to
   assert.equal(issue.status, "in_review");
   assert.match(leftLines(env).find((l) => l.issue === issue.identifier).reason, /you changed its status after PR #96 merged/);
   assert.equal(control.status, "done", "the relay's own hand-back isn't yours");
+});
+
+// ---------------------------------------------------------------- PRs a comment only mentions
+
+const noteOf = (env, issue) => env.logs.filter((l) => l.msg === "watchdog: a note for the board" && l.text.startsWith(`${issue.identifier} waits for your approval`));
+
+// Another issue's PR, in GitHub's own terms.
+function otherPr(env, number, fields = {}) {
+  const p = pull(number, { title: `ACM-1: another change ${number}`, ...fields });
+  (env.gh.pulls[REPO] ??= []).push(p);
+  return p;
+}
+const mergedFields = (env, by = "Owner") => ({ state: "closed", merged: true, merged_at: iso(env.clock.now), merged_by: { login: by }, merge_commit_sha: "fedcba0987654321" });
+
+// The issue's own PR merges while the issue is with its agent, so the merge approves nothing.
+async function ownMergedEarly(env, number) {
+  const issue = newIssue(env);
+  const p = prOf(env, issue, number);
+  assert.equal((await merge(env, issue, p)).action, "comment", "not at your stage yet");
+  return issue;
+}
+
+test("another issue's PR a comment names, merged after the issue's own: the issue's own merge still approves it", async (t) => {
+  const env = await env23(t);
+  const issue = await ownMergedEarly(env, 101);
+  env.later(60);
+  const blocker = otherPr(env, 102, mergedFields(env));
+  env.later(5);
+  handOff(env, issue, `PR #101 is merged. The blocker's fix, ${blocker.html_url}, is in too. Merge completes this issue.`);
+  env.later(1);
+  await env.watchdog.tick();
+  assert.equal(issue.status, "done");
+  assert.match(approvals(env, issue)[0].body.comment, /^Approved: PR #101 merged into `main` by @Owner/);
+});
+
+test("another issue's PR a comment names, still open or closed without merging: the issue is approved", async (t) => {
+  const env = await env23(t);
+  const issue = await ownMergedEarly(env, 111);
+  const gone = await ownMergedEarly(env, 113);
+  env.later(60);
+  const open = otherPr(env, 112);
+  const closed = otherPr(env, 114, { state: "closed", merged: false, closed_at: iso(env.clock.now) });
+  handOff(env, issue, `PR #111 is merged. ${open.html_url} builds on it.`);
+  handOff(env, gone, `PR #113 is merged. ${closed.html_url} was given up.`);
+  env.later(1);
+  await env.watchdog.tick();
+  assert.equal(issue.status, "done");
+  assert.equal(gone.status, "done");
+});
+
+test("an open PR that may be the issue's still stops the approval: named after it further on in the title, on its branch name, or naming no issue", async (t) => {
+  const env = await env23(t);
+  for (const [i, fields] of [
+    (id) => ({ title: `Follow-up for ${id}` }),
+    (id) => ({ title: "Follow-up", head: { ref: `${id.toLowerCase()}-part-two`, sha: "x" } }),
+    () => ({ title: "Follow-up" }),
+  ].entries()) {
+    const issue = await ownMergedEarly(env, 121 + i * 10);
+    env.later(10);
+    const open = otherPr(env, 122 + i * 10, fields(issue.identifier));
+    handOff(env, issue, `Done. The follow-up is ${open.html_url}.`);
+    env.later(4);
+    await env.watchdog.tick();
+    assert.equal(issue.status, "in_review", `case ${i}`);
+    assert.match(leftLines(env).find((l) => l.issue === issue.identifier).reason, new RegExp(`PR #${122 + i * 10} is still open`));
+  }
+});
+
+test("the issue's own PRs are found however many others its comments name", async (t) => {
+  const env = await env23(t);
+  // Its own PR is known only by its title, and its link comes after four others.
+  const known = (number) => {
+    const issue = newIssue(env);
+    const p = pull(number, { title: `${issue.identifier}: fix the parser` });
+    env.gh.pulls[REPO] = [...(env.gh.pulls[REPO] ?? []), p];
+    return { issue, p };
+  };
+  const others = [141, 142, 143, 144].map((n) => otherPr(env, n, mergedFields(env)));
+  const list = others.map((o) => o.html_url).join(" ");
+  const a = known(145);
+  await merge(env, a.issue, a.p);
+  const b = known(146);
+  await merge(env, b.issue, b.p);
+  const next = pull(147, { title: `${b.issue.identifier}: part two` }); // still open
+  env.gh.pulls[REPO].push(next);
+  env.later(10);
+  handOff(env, a.issue, `Checked against ${list}. This one: ${a.p.html_url}`);
+  handOff(env, b.issue, `Checked against ${list}. This one: ${b.p.html_url} and ${next.html_url}`);
+  env.later(1);
+  await env.watchdog.tick();
+  assert.equal(a.issue.status, "done");
+  assert.equal(b.issue.status, "in_review");
+  assert.match(leftLines(env).find((l) => l.issue === b.issue.identifier).reason, /PR #147 is still open/);
+});
+
+test("work products Paperclip can't list: nothing is decided on a guess, and it is tried again", async (t) => {
+  const env = await env23(t);
+  const issue = await ownMergedEarly(env, 151);
+  // Its second PR is its own by its work product alone; its title names another issue.
+  const second = otherPr(env, 152);
+  env.db.workProducts[issue.id].push({ id: uuid(), type: "pull_request", url: second.html_url, status: "active" });
+  env.later(10);
+  handOff(env, issue, `PR #151 is merged, ${second.html_url} is next. See https://github.com/org/app/pull/151`);
+  env.fake.fail("GET", new RegExp(`^/api/issues/${issue.id}/work-products$`), 500, { times: 100 });
+  env.later(1);
+  await env.watchdog.tick();
+  assert.equal(approvals(env, issue).length, 0);
+  assert.equal(leftLines(env).length, 0, "nothing concluded");
+  env.fake.clearFailures();
+  env.later(4);
+  await env.watchdog.tick();
+  assert.equal(issue.status, "in_review");
+  assert.match(leftLines(env)[0].reason, /PR #152 is still open/);
+});
+
+// ---------------------------------------------------------------- merged in another issue's PR
+
+test("nothing of its own left to merge, and the hand-off names a PR of another issue you merged: the board is told once per hand-off, nothing approved", async (t) => {
+  const env = await env23(t);
+  const issue = newIssue(env);
+  const own = prOf(env, issue, 161);
+  Object.assign(own, { state: "closed", merged: false, closed_at: iso(env.clock.now) });
+  const other = newIssue(env, { title: "The other issue" });
+  const fix = prOf(env, other, 162);
+  env.later(5);
+  await merge(env, other, fix);
+  env.later(30);
+  // Written the way agents do, with no link.
+  handOff(env, issue, "PR #161 was closed: the fix is in PR #162, checked on `main`.");
+  env.later(1);
+  await env.watchdog.tick();
+  assert.equal(issue.status, "in_review");
+  assert.equal(approvals(env, issue).length, 0, "an approval is yours");
+  const [note] = noteOf(env, issue);
+  assert.match(note.text, /no open PR/);
+  assert.match(note.text, /its hand-off names PR #162, which you merged on \d{4}-\d\d-\d\d \d\d:\d\d UTC/);
+  assert.ok(note.text.includes(`\`pch approve ${issue.identifier}\``));
+  assert.ok(note.text.includes(fix.html_url));
+
+  // Not again for the same hand-off, also after a restart.
+  env.later(70);
+  await env.watchdog.tick();
+  await createWatchdog(env.ctx, env.state).tick();
+  assert.equal(noteOf(env, issue).length, 1);
+
+  // Handed back again: once more.
+  env.later(10);
+  handOff(env, issue, `Checked again: ${fix.html_url} has the fix.`);
+  env.later(1);
+  await env.watchdog.tick();
+  assert.equal(noteOf(env, issue).length, 2);
+});
+
+test("no such note when a PR of the issue is open, the PR wasn't merged by you or isn't merged, or the hand-off says there is more to do", async (t) => {
+  const env = await env23(t);
+  const mine = otherPr(env, 171, mergedFields(env));
+  const agents = otherPr(env, 172, mergedFields(env, "agent-bot"));
+  const unmerged = otherPr(env, 173);
+  const waiting = newIssue(env);
+  prOf(env, waiting, 174); // its own, open: your merge will decide it
+  handOff(env, waiting, `PR #174 is ready. It builds on ${mine.html_url}.`);
+  const notYours = newIssue(env);
+  handOff(env, notYours, `The fix is in ${agents.html_url}.`);
+  const notYet = newIssue(env);
+  handOff(env, notYet, `The fix is in ${unmerged.html_url}.`);
+  const more = newIssue(env);
+  handOff(env, more, `The first half is in ${mine.html_url}. ${MARKER}: the rollout remains.`);
+  const none = newIssue(env);
+  handOff(env, none, "Written up; nothing to merge.");
+  env.later(1);
+  await env.watchdog.tick();
+  for (const issue of [waiting, notYours, notYet, more, none]) {
+    assert.equal(noteOf(env, issue).length, 0, issue.identifier);
+    assert.equal(issue.status, "in_review");
+  }
+});
+
+test("a dry run logs the note once and records nothing", async (t) => {
+  const env = await env23(t, { DRY_RUN: "true" });
+  const issue = newIssue(env);
+  handOff(env, issue, `The fix is in ${otherPr(env, 181, mergedFields(env)).html_url}.`);
+  env.later(1);
+  await env.watchdog.tick();
+  env.later(70);
+  await env.watchdog.tick();
+  assert.equal(noteOf(env, issue).length, 1);
+  assert.equal(env.state.nudges.entries().filter(([k]) => k.includes(issue.id)).length, 0);
+});
+
+test("namedRefs: links and bare numbers, the bare ones only with one repository", () => {
+  const texts = ["The fix is in **PR #12** and pull request [#13](https://github.com/org/app/pull/13); issue #14 and https://github.com/other/repo/pull/15 aren't."];
+  assert.deepEqual(namedRefs(texts, [REPO]), [{ repo: REPO, number: 13 }, { repo: REPO, number: 12 }]);
+  assert.deepEqual(namedRefs(texts, [REPO, "org/web"]), [{ repo: REPO, number: 13 }]);
+  assert.deepEqual(namedRefs([null, ""], [REPO]), []);
 });

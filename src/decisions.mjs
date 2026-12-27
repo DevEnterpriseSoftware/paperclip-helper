@@ -41,6 +41,8 @@ import { findIdentifiers, titleIdentifier } from "./identifiers.mjs";
 const MAX_CHAINED_STAGES = 3;
 // Issues looked at for one PR, counting blockers and deeper subtasks.
 const MAX_RELATED_ISSUES = 40;
+// PRs read per issue: enough that those its comments mention don't crowd out its own.
+const MAX_ISSUE_PRS = 20;
 // The slack between a move to review and the hand-off comment sent with it.
 const HAND_OFF_SLACK_MS = 2 * 60_000;
 // The issue statuses a merge may close when its review stages were wiped.
@@ -61,14 +63,20 @@ export const mergedKey = (repo, number) => `merged:${String(repo).toLowerCase()}
 
 // The issue's pull requests (prRefs: its work products, its last 20 comments and the
 // relay's notes) as GitHub has them: { merged, open, closed } (closed: without merging),
-// each [{ repo, number, url, pull }]. A PR GitHub doesn't show is left out.
+// each [{ repo, number, url, pull }]. A PR GitHub doesn't show is left out. A comment can
+// name another issue's PR: to act on the issue's own, use ownPulls() (createDecisions).
 export async function issuePulls({ api, config, github }, issue) {
   const [products, comments, notes] = await Promise.all([
     api.request("GET", `/api/issues/${issue.id}/work-products`).catch(() => []),
     api.request("GET", `/api/issues/${issue.id}/comments?order=desc&limit=20`).catch(() => []),
     notesText(api, issue.id).catch(() => ""),
   ]);
-  const refs = prRefs({ workProducts: products, texts: [...(Array.isArray(comments) ? comments : []).map((c) => c?.body), notes] }, config.repos);
+  const refs = prRefs({ workProducts: products, texts: [...(Array.isArray(comments) ? comments : []).map((c) => c?.body), notes] }, config.repos, MAX_ISSUE_PRS);
+  return readPulls(github, refs);
+}
+
+// Those pull requests ([{ repo, number }]) as GitHub has them, sorted as issuePulls says.
+export async function readPulls(github, refs) {
   const merged = [];
   const open = [];
   const closed = [];
@@ -81,6 +89,14 @@ export async function issuePulls({ api, config, github }, issue) {
     else closed.push(pr);
   }
   return { merged, open, closed };
+}
+
+// The pull requests some texts name: by URL, or as agents often write them, "PR #12", which
+// counts only when GITHUB_REPOS has one repository it can be in. [{ repo, number }]
+const PR_NUMBER = /\b(?:PRs?|pull requests?)[\s*_`[]*#(\d+)/gi;
+export function namedRefs(texts, repos) {
+  const byNumber = repos.length === 1 ? texts.flatMap((t) => [...String(t ?? "").matchAll(PR_NUMBER)].map((m) => `https://github.com/${repos[0]}/pull/${m[1]}`)) : [];
+  return prRefs({ texts: [...texts, ...byNumber] }, repos, MAX_ISSUE_PRS);
 }
 
 // Why a blocked issue can't simply go back to its approval stage, or null when it can:
@@ -570,9 +586,9 @@ export function createDecisions(ctx, { github = null } = {}) {
   // The issue whose execution workspace has this branch: { issueId } or
   // { several: [identifiers] } or {}. A live workspace counts before an archived
   // one: a branch can outlive the workspace it was made in, and be reused.
-  async function branchOwner(companyId, branch) {
+  async function branchOwner(companyId, branch, { strict = false } = {}) {
     if (!companyId || !branch) return {};
-    const rows = await api.request("GET", `/api/companies/${companyId}/execution-workspaces`).catch(() => []);
+    const rows = await api.request("GET", `/api/companies/${companyId}/execution-workspaces`).catch(strict ? missing([]) : () => []);
     const mine = (Array.isArray(rows) ? rows : []).filter((w) => w?.branchName === branch && w.sourceIssueId);
     const live = mine.filter((w) => w.status !== "archived");
     const ids = [...new Set((live.length ? live : mine).map((w) => w.sourceIssueId))];
@@ -582,13 +598,39 @@ export function createDecisions(ctx, { github = null } = {}) {
   }
 
   // Whether the issue owns the PR by any of resolveOwner()'s three tests: the last
-  // check before an automatic notice writes to it.
-  async function ownsPr(issue, pr) {
+  // check before an automatic notice writes to it. `strict`: a failed read fails, rather
+  // than counting as not the issue's.
+  async function ownsPr(issue, pr, { strict = false } = {}) {
     if (!issue?.id) return false;
     if (issue.identifier && titleIdentifier(pr, ctx.prefixes()) === issue.identifier) return true;
-    if (await listsPr(issue, pr)) return true;
-    const branch = await branchOwner(issue.companyId, pr?.head?.ref);
+    if (await listsPr(issue, pr, { strict })) return true;
+    const branch = await branchOwner(issue.companyId, pr?.head?.ref, { strict });
     return branch.issueId === issue.id;
+  }
+
+  // The issue's own pull requests, for an approval that rests on their merge (watchdog 23 and
+  // `pch approve` on a blocked issue): `pulls` (issuePulls' by default) without those of other
+  // issues, which its comments only mention. An approval can't be taken back, so in doubt a PR
+  // counts against it:
+  //   * `merged`: its own by ownsPr() (a work product, its title or its workspace branch);
+  //   * `open` and `closed`: also one that names this issue first, anywhere, or names no
+  //     issue. Only one that is clearly another issue's is passed over;
+  //   * `others`: the merged ones that aren't its own.
+  // A failed read fails, rather than taking a PR for another issue's.
+  async function ownPulls(issue, pulls = null) {
+    const { merged = [], open = [], closed = [] } = pulls ?? (await issuePulls({ api, config, github }, issue));
+    const isOwn = (p) => ownsPr(issue, p, { strict: true });
+    const mayBeOwn = async (p) => {
+      const [first] = findIdentifiers(p, ctx.prefixes());
+      return !first || first === issue.identifier || isOwn(p);
+    };
+    const keep = async (list, test) => {
+      const out = [];
+      for (const item of list) if (await test(item.pull)) out.push(item);
+      return out;
+    };
+    const own = await keep(merged, isOwn);
+    return { merged: own, open: await keep(open, mayBeOwn), closed: await keep(closed, mayBeOwn), others: merged.filter((m) => !own.includes(m)) };
   }
 
   // The PR's own issue (the first it names), being worked on or in review, with no
@@ -600,6 +642,23 @@ export function createDecisions(ctx, { github = null } = {}) {
     if (!CLOSABLE.has(issue.status) || issue.executionState?.status === "pending") return false;
     if (issue.executionPolicy?.stages?.length) return false;
     return Boolean(stagesWipe(await issueActivity(api, issue.id)));
+  }
+
+  // An issue that never had review stages, handed to you in review: your merge of its own PR
+  // has no approval to record, and nothing else would close it. True only when the hand-off
+  // says that the merge completes it (RELAY_MERGE_COMPLETES_MARKER), nothing says that it
+  // doesn't, no other PR of it is open, and it isn't held. `issue`: read in full.
+  async function completesWithoutStages(issue, pr) {
+    if (!config.relayDoneWithoutStages || issue?.status !== "in_review" || issue.executionBlocker) return false;
+    if (issue.executionPolicy?.stages?.length || issue.executionState?.status === "pending") return false;
+    const { userId } = await ctx.identity();
+    if (!userId || issue.assigneeUserId !== userId) return false;
+    if (!(await ownsPr(issue, pr, { strict: true }))) return false;
+    const texts = await handOffTexts(issue, { byMover: true });
+    if (!texts.some((t) => completesSaid(t, config.relayMergeCompletesMarker))) return false;
+    // Also here: mergeKeepsOpen reads the comments again, and a read that fails says nothing.
+    if (texts.some((t) => keepOpenSaid(t, config.relayMergeKeepOpenMarker))) return false;
+    return !(await mergeKeepsOpen(issue)) && !(await otherOpenPrs(issue, pr)).length;
   }
 
   // Does your merge finish the issue? null when it does; otherwise why not:
@@ -659,15 +718,19 @@ export function createDecisions(ctx, { github = null } = {}) {
   // hand-off comment itself included. A board move back to review (the resume
   // sweep's restore, a drag in the UI) isn't a hand-off. Without the log, the
   // implementer's latest comment.
-  async function handOffTexts(issue) {
+  // An issue without stages doesn't say who its implementer is. With { byMover: true } it is
+  // the agent that moved it to review, and without that move on record there is no hand-off.
+  async function handOffTexts(issue, { byMover = false } = {}) {
     const [comments, activity] = await Promise.all([
       api.request("GET", `/api/issues/${issue.id}/comments?order=desc&limit=50`).catch(() => null),
       issueActivity(api, issue.id),
     ]);
-    const implementer = issue.executionState?.returnAssignee?.agentId ?? issue.assigneeAgentId ?? null;
+    const moves = (Array.isArray(activity) ? activity : []).filter((e) => e?.action === "issue.updated" && e.details?.changes?.status?.to === "in_review");
+    const mover = byMover ? moves.find((e) => e.actorType === "agent") : null;
+    if (byMover && !mover) return [];
+    const implementer = mover ? (mover.agentId ?? mover.actorId) : (issue.executionState?.returnAssignee?.agentId ?? issue.assigneeAgentId ?? null);
     if (!Array.isArray(comments)) log.warn("relay: couldn't read the issue's comments; looking for the keep-open marker without its hand-off", { identifier: issue.identifier ?? issue.id });
     const own = (Array.isArray(comments) ? comments : []).filter((c) => c.authorAgentId && (!implementer || c.authorAgentId === implementer));
-    const moves = (Array.isArray(activity) ? activity : []).filter((e) => e?.action === "issue.updated" && e.details?.changes?.status?.to === "in_review");
     const byAgent = (e) => (implementer ? (e.agentId ?? e.actorId) === implementer : e.actorType === "agent");
     const entered = moves.find(byAgent) ?? moves[0];
     if (!entered) return own.slice(0, 1).map((c) => c.body);
@@ -785,6 +848,21 @@ export function createDecisions(ctx, { github = null } = {}) {
         comment: signed(`${comment}\n\nThis issue's review stages had been wiped, so there was no approval to record: closed as done on the merge.${note}`, RELAYED_SIGNATURE),
       });
       return { identifier, action: "done", reason: "its review stages were wiped" };
+    }
+    if (!waiting && merged && kind === "approve" && !automatic && issue.status === "in_review") {
+      // Your merge of its own PR, on an issue that never had stages: closed when its hand-off
+      // says that the merge completes it. Else a comment, below.
+      const full = await get(identifier);
+      if (await completesWithoutStages(full, pr)) {
+        const reason = "it has no review stages, and its hand-off says the merge completes it";
+        if (config.dryRun) return { identifier, action: "done (dry run)", reason };
+        const note = await unfinishedNote(full);
+        await api.request("PATCH", `/api/issues/${encodeURIComponent(identifier)}`, {
+          status: "done",
+          comment: signed(`${comment}\n\nThis issue has no review stages, so there was no approval to record: its hand-off says the merge completes it, so it is closed as done.${note}`, RELAYED_SIGNATURE),
+        });
+        return { identifier, action: "done", reason };
+      }
     }
     let reopened = false;
     if (!waiting && merged && kind === "approve" && !automatic && issue.status === "blocked") {
@@ -912,5 +990,5 @@ export function createDecisions(ctx, { github = null } = {}) {
     return addComment(target?.issue?.identifier ?? identifiers[0], comment);
   }
 
-  return { resolveTarget, resolveOwner, ownsPr, decide, addNote, addComment, commentOnTarget, mergeKeepsOpen, handOffTexts };
+  return { resolveTarget, resolveOwner, ownsPr, ownPulls, decide, addNote, addComment, commentOnTarget, mergeKeepsOpen, handOffTexts };
 }

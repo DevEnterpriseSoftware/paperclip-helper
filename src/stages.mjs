@@ -23,14 +23,15 @@ import { notesText } from "./quiet-notes.mjs";
 
 const PR_URL = /https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)/gi;
 const LOOKBACK_MS = 3 * 24 * 60 * 60_000; // only issues touched in the last few days
-const MAX_PRS = 3; // per issue
+const MAX_PRS = 3; // per issue, unless the caller says otherwise
 const CONCURRENCY = 4;
 
 const stagesOf = (policy) => (Array.isArray(policy?.stages) ? policy.stages : []);
 
 // The pull requests an issue points at, in GITHUB_REPOS: its PR work products and
-// any PR URL in the texts given (its recent comments, the relay's notes). [{ repo, number }]
-export function prRefs({ workProducts = [], texts = [] }, repos) {
+// any PR URL in the texts given (its recent comments, the relay's notes), the first `max`
+// of them. [{ repo, number }]
+export function prRefs({ workProducts = [], texts = [] }, repos, max = MAX_PRS) {
   const found = new Map();
   const add = (repo, number) => {
     const r = String(repo ?? "").toLowerCase();
@@ -45,7 +46,7 @@ export function prRefs({ workProducts = [], texts = [] }, repos) {
     else add(wp.metadata?.repo, wp.metadata?.number);
   }
   for (const text of texts) for (const m of String(text ?? "").matchAll(PR_URL)) add(m[1], m[2]);
-  return [...found.values()].slice(0, MAX_PRS);
+  return [...found.values()].slice(0, max);
 }
 
 // The activity entry in which an agent removed the issue's stages, or null:

@@ -19,6 +19,9 @@
 //   * PR merged by you, its issue's      → the issue is closed as done with the
 //     review stages wiped                  merge comment, as the approval would
 //                                          have (RELAY_DONE_WITHOUT_STAGES)
+//   * PR merged by you, its issue in     → the same, only when its hand-off says the
+//     review with you, without stages      merge completes it
+//                                          (RELAY_MERGE_COMPLETES_MARKER)
 //   * PR merged by you, when the merge   → changes requested instead of approve:
 //     doesn't finish the issue (its        the issue goes back to its implementer
 //     hand-off or description says so,     for the rest of the work

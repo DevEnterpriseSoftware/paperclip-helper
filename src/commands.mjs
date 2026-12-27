@@ -35,7 +35,7 @@ import { answerFor, findCard } from "./answer.mjs";
 export { why } from "./why.mjs";
 import { excerpt } from "./advice.mjs";
 import { findReady } from "./ready.mjs";
-import { backToApproval, blockedForOtherReasons, issuePulls } from "./decisions.mjs";
+import { backToApproval, blockedForOtherReasons, createDecisions, namedRefs, readPulls } from "./decisions.mjs";
 import { COUNTERS, clearProblems as clearMetricsProblems, minutesSaved, readMetrics } from "./metrics.mjs";
 import { colours } from "./colour.mjs";
 
@@ -272,6 +272,8 @@ export async function check(ctx, identifier) {
   out(
     approvalWaitingOn(issue, me.userId)
       ? "A merge by you would approve it (status done), unless the PR names another issue that's also waiting on you."
+      : ctx.config.relayDoneWithoutStages && ctx.config.relayMergeCompletesMarker && issue.status === "in_review" && issue.assigneeUserId === me.userId && !issue.executionPolicy?.stages?.length
+      ? `It has no review stages. A merge of its own PR by you closes it (status done) if its hand-off says "${ctx.config.relayMergeCompletesMarker}", and otherwise only adds a comment.`
       : "A merge would only add a comment: the decision is not waiting on you.",
   );
 }
@@ -933,10 +935,12 @@ export async function decide(ctx, kind, identifier, text) {
 }
 
 // approve on an issue Paperclip blocked for the board whose PR has merged (decisions.mjs,
-// issuePulls): back to its approval stage with a comment that says why, then approved
+// ownPulls): back to its approval stage with a comment that says why, then approved
 // there when it waits on you. Refused, with nothing changed, when the issue is blocked for
 // another reason (a hold, an open blocker), when its PR hasn't merged or another is open,
-// or when GitHub can't be asked.
+// or when GitHub can't be asked. Another issue's PR that a comment only mentions neither
+// stops it nor counts as the merge: without a merged PR of its own, the refusal names the
+// merged ones its comments do, for you to check.
 async function approveBlocked(ctx, identifier, issue, comment, userId) {
   const { api, config } = ctx;
   const other = blockedForOtherReasons(issue);
@@ -945,10 +949,17 @@ async function approveBlocked(ctx, identifier, issue, comment, userId) {
     throw new Error(`${identifier} is blocked. pch approve moves a blocked issue back to its approval stage only once its PR has merged, and needs GITHUB_TOKEN or GITHUB_TOKEN_FILE to check. Nothing changed.`);
   }
   const github = createGitHub({ config, log: ctx.log });
-  const { merged, open } = await issuePulls({ api, config, github }, issue);
+  const { merged, open } = await createDecisions(ctx, { github }).ownPulls(issue);
   const label = (prs) => prs.map((p) => `PR #${p.number}`).join(", ");
   if (open.length) throw new Error(`${identifier} is blocked, and ${label(open)} ${open.length === 1 ? "is" : "are"} still open. Nothing changed.`);
-  if (!merged.length) throw new Error(`${identifier} is blocked, and no merged PR of its was found in GITHUB_REPOS. Nothing changed.`);
+  if (!merged.length) {
+    const comments = await api.request("GET", `/api/issues/${issue.id}/comments?order=desc&limit=20`).catch(() => []);
+    const named = (await readPulls(github, namedRefs((Array.isArray(comments) ? comments : []).map((c) => c?.body), config.repos))).merged;
+    const check = named.length
+      ? ` Its comments name ${label(named)}, which merged: check whether ${named.length === 1 ? "that covers" : "those cover"} this issue, and if so approve it in Paperclip.`
+      : "";
+    throw new Error(`${identifier} is blocked, and no merged PR of its own was found in GITHUB_REPOS.${check} Nothing changed.`);
+  }
   const fresh = await backToApproval(
     api,
     identifier,

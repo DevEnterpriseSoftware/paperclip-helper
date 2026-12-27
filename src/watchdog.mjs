@@ -301,6 +301,9 @@
 //    approved as your merge would have been, once per hand-off, when it was handed back
 //    after the merge and that hand-off doesn't say there is more to do, or, waiting on
 //    you before the merge, its hand-off says the merge completes it. Else logged once.
+//    PRs of other issues that its comments only mention don't count. An issue with no
+//    open or merged PR of its own, whose hand-off names a PR you merged, is told to the
+//    board once.
 //
 // 24. Runs left running with a lost process after Paperclip restarted (detached-runs.mjs).
 //    Paperclip keeps a run whose child it can't prove stopped `running` for good
